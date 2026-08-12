@@ -100,14 +100,13 @@ func (d *DB) ListVideos(limit, offset int) ([]Video, error) {
 	return videos, rows.Err()
 }
 
-// ListVideosByDate retorna as gravações de um dia específico (formato "2006-01-02"),
-// ordenadas da mais recente para a mais antiga.
-// Usa substr em vez de strftime: created_at é salvo como RFC3339 com o offset
-// de fuso já embutido (ex: "2026-07-27T21:35:00-03:00"), e o strftime do
-// SQLite normaliza esse valor para UTC antes de extrair a data — o que
-// desloca gravações feitas entre 21h e 23h59 (horário local) para o dia
-// seguinte. substr pega os 10 primeiros caracteres da string tal como
-// gravada, sem essa reinterpretação de fuso.
+/*
+	ListVideosByDate retorna as gravações de um dia específico (formato "2006-01-02"), ordenadas da mais recente para a mais antiga.
+
+Usa substr em vez de strftime: created_at é salvo como RFC3339 com o offset de fuso já embutido (ex: "2026-07-27T21:35:00-03:00"), e o strftime do
+SQLite normaliza esse valor para UTC antes de extrair a data — o que desloca gravações feitas entre 21h e 23h59 (horário local) para o dia
+seguinte. substr pega os 10 primeiros caracteres da string tal como gravada, sem essa reinterpretação de fuso.
+*/
 func (d *DB) ListVideosByDate(date string) ([]Video, error) {
 	rows, err := d.conn.Query(
 		`SELECT id, filename, path, created_at, duration, size, status
@@ -132,8 +131,7 @@ func (d *DB) ListVideosByDate(date string) ([]Video, error) {
 	return videos, rows.Err()
 }
 
-// RecordingDates retorna a lista de datas (formato "2006-01-02") que possuem
-// pelo menos uma gravação, mais recentes primeiro. Usado para marcar no
+// RecordingDates retorna a lista de datas (formato "2006-01-02") que possuem pelo menos uma gravação, mais recentes primeiro. Usado para marcar no
 // calendário do frontend quais dias têm vídeo disponível.
 func (d *DB) RecordingDates() ([]string, error) {
 	rows, err := d.conn.Query(
@@ -233,8 +231,7 @@ func (d *DB) CountByStatus(status string) (int, error) {
 	return count, err
 }
 
-// AverageRecentVideoSize retorna o tamanho médio (em bytes) dos últimos N
-// vídeos completos, usado para estimar a taxa de crescimento do disco.
+// AverageRecentVideoSize retorna o tamanho médio (em bytes) dos últimos vídeos completos, usado para estimar a taxa de crescimento do disco.
 func (d *DB) AverageRecentVideoSize(n int) (float64, error) {
 	rows, err := d.conn.Query(
 		`SELECT size FROM videos WHERE status = 'complete' ORDER BY created_at DESC LIMIT ?`, n,

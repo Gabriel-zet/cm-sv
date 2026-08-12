@@ -13,8 +13,8 @@ type CameraConfig struct {
 
 type StorageConfig struct {
 	Path       string `json:"path"`
-	MaxUsage   int    `json:"max_usage"`   // percentage, e.g. 85
-	TargetLow  int    `json:"target_low"`  // percentage to clean down to, e.g. 75
+	MaxUsage   int    `json:"max_usage"`  // percentage, e.g.
+	TargetLow  int    `json:"target_low"` // percentage to clean down to, e.g.
 	SegmentMin int    `json:"segment_minutes"`
 }
 
@@ -23,8 +23,8 @@ type ServerConfig struct {
 }
 
 type AuthConfig struct {
-	Username     string `json:"username"`
-	PasswordHash string `json:"password_hash"` // bcrypt hash
+	Username      string `json:"username"`
+	PasswordHash  string `json:"password_hash"` // bcrypt hash
 	SessionSecret string `json:"session_secret"`
 }
 
@@ -50,7 +50,7 @@ func Load(path string) (*Config, error) {
 		cfg.Storage.MaxUsage = 50
 	}
 	if cfg.Storage.TargetLow == 0 {
-		cfg.Storage.TargetLow = 75
+		cfg.Storage.TargetLow = 40
 	}
 	if cfg.Storage.SegmentMin == 0 {
 		cfg.Storage.SegmentMin = 10
