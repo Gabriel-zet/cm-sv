@@ -1,0 +1,26 @@
+[Unit]
+Description=Camera Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=camera
+Group=camera
+WorkingDirectory=/opt/camera-server
+ExecStart=/opt/camera-server/camera-server -config /opt/camera-server/configs/config.json
+Restart=always
+RestartSec=5
+LimitNOFILE=65536
+
+# Logs vão para o journal (journalctl -u camera-server -f)
+StandardOutput=journal
+StandardError=journal
+
+# Hardening básico (ajuste StorageDir se necessário)
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/srv/camera
+
+[Install]
+WantedBy=multi-user.target

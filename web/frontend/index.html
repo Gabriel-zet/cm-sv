@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Cm - sv</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+
+<body>
+
+  <div id="login-view" class="view">
+    <div class="login-box">
+      <h1>🎥 Câmera</h1>
+      <p class="subtitle">Faça login para continuar</p>
+      <input id="login-user" type="text" placeholder="Usuário" autocomplete="username">
+      <input id="login-pass" type="password" placeholder="Senha" autocomplete="current-password">
+      <button id="login-btn">Entrar</button>
+      <p id="login-error" class="error"></p>
+    </div>
+  </div>
+
+  <div id="app-view" class="view" style="display:none">
+    <header>
+      <h1>🎥 DVR Residencial</h1>
+      <nav>
+        <button class="tab-btn active" data-tab="dashboard">Dashboard</button>
+        <button class="tab-btn" data-tab="live">Ao vivo</button>
+        <button class="tab-btn" data-tab="recordings">Gravações</button>
+        <button id="logout-btn">Sair</button>
+      </nav>
+    </header>
+
+    <main>
+      <section id="tab-dashboard" class="tab active">
+        <div class="cards">
+          <div class="card">
+            <span class="card-label">Câmera</span>
+            <span id="cam-status" class="card-value">--</span>
+          </div>
+          <div class="card">
+            <span class="card-label">Gravação</span>
+            <span id="rec-status" class="card-value">--</span>
+          </div>
+          <div class="card">
+            <span class="card-label">Disco usado</span>
+            <span id="disk-status" class="card-value">--</span>
+            <div class="progress-bar">
+              <div id="disk-progress" class="progress-fill"></div>
+            </div>
+          </div>
+          <div class="card">
+            <span class="card-label">RAM usada</span>
+            <span id="ram-status" class="card-value">--</span>
+            <div class="progress-bar">
+              <div id="ram-progress" class="progress-fill"></div>
+            </div>
+          </div>
+          <div class="card">
+            <span class="card-label">CPU usada</span>
+            <span id="cpu-status" class="card-value">--</span>
+          </div>
+          <div class="card">
+            <span class="card-label">Próxima limpeza</span>
+            <span id="cleanup-status" class="card-value">--</span>
+          </div>
+          <div class="card">
+            <span class="card-label">Última gravação</span>
+            <span id="last-video" class="card-value">--</span>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-live" class="tab">
+        <img id="live-player" alt="Ao vivo">
+        <p class="hint">O stream ao vivo</p>
+      </section>
+
+      <section id="tab-recordings" class="tab">
+        <div class="date-nav">
+          <button id="date-prev" class="date-nav-btn" aria-label="Dia anterior">◀</button>
+          <input type="date" id="date-picker">
+          <button id="date-next" class="date-nav-btn" aria-label="Próximo dia">▶</button>
+          <button id="date-today" class="date-nav-today">Hoje</button>
+        </div>
+        <div id="recordings-list" class="recordings-list"></div>
+      </section>
+    </main>
+
+    <div id="player-modal" class="modal">
+      <div class="modal-content">
+        <button id="close-player">✕</button>
+        <video id="modal-player" controls autoplay></video>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+
+</html>

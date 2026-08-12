@@ -1,0 +1,312 @@
+package api
+
+import (
+	"encoding/json"
+	"log"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"camera-server/internal/auth"
+	"camera-server/internal/config"
+	"camera-server/internal/database"
+	"camera-server/internal/monitor"
+	"camera-server/internal/recorder"
+	"camera-server/internal/storage"
+)
+
+type Server struct {
+	cfg      *config.Config
+	db       *database.DB
+	storage  *storage.Manager
+	recorder *recorder.Recorder
+	live     *recorder.LiveHLS
+	authMgr  *auth.Manager
+	frontend string
+}
+
+func NewServer(cfg *config.Config, db *database.DB, st *storage.Manager, rec *recorder.Recorder, live *recorder.LiveHLS, authMgr *auth.Manager, frontendDir string) *Server {
+	return &Server{cfg: cfg, db: db, storage: st, recorder: rec, live: live, authMgr: authMgr, frontend: frontendDir}
+}
+
+func (s *Server) Routes() http.Handler {
+	mux := http.NewServeMux()
+
+	// autenticação (públicas)
+	mux.HandleFunc("POST /api/login", s.handleLogin)
+	mux.HandleFunc("POST /api/logout", s.handleLogout)
+
+	// rotas protegidas
+	protected := http.NewServeMux()
+	protected.HandleFunc("GET /api/status", s.handleStatus)
+	protected.HandleFunc("GET /api/videos", s.handleListVideos)
+	protected.HandleFunc("GET /api/videos/dates", s.handleListRecordingDates)
+	protected.HandleFunc("GET /api/videos/{id}", s.handleGetVideo)
+	protected.HandleFunc("DELETE /api/videos/{id}", s.handleDeleteVideo)
+	protected.HandleFunc("GET /stream/{filename}", s.handleStreamVideo)
+	protected.HandleFunc("GET /camera/live.m3u8", s.handleLivePlaylist)
+	protected.HandleFunc("GET /camera/{segment}", s.handleLiveSegment)
+	protected.HandleFunc("GET /camera/live.mjpg", s.handleLiveMJPEG)
+	mux.Handle("/api/status", s.authMgr.Middleware(protected))
+	mux.Handle("/api/videos", s.authMgr.Middleware(protected))
+	mux.Handle("/api/videos/", s.authMgr.Middleware(protected))
+	mux.Handle("/stream/", s.authMgr.Middleware(protected))
+	mux.Handle("/camera/", s.authMgr.Middleware(protected))
+
+	// frontend estático (a própria página de login também fica aqui o JS do frontend trata o redirecionamento se não autenticado)
+	mux.Handle("/", http.FileServer(http.Dir(s.frontend)))
+
+	return withLogging(mux)
+}
+
+func withLogging(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r)
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, v interface{}) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(v)
+}
+
+// --- Auth ---
+
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "corpo inválido"})
+		return
+	}
+	token, err := s.authMgr.Login(body.Username, body.Password)
+	if err != nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
+		return
+	}
+	s.authMgr.SetCookie(w, token)
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if cookie, err := r.Cookie("camera_session"); err == nil {
+		s.authMgr.Logout(cookie.Value)
+	}
+	s.authMgr.ClearCookie(w)
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// --- Status ---
+
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	recStatus := s.recorder.GetStatus()
+	usage, _ := s.storage.DiskUsage()
+	latest, _ := s.db.LatestVideo()
+	cameraOnline := monitor.CameraReachable(s.cfg.Camera.RTSP)
+	memUsage := monitor.GetMemoryUsage()
+	cpuUsage := monitor.GetCPUUsage()
+	cleanupEstimate := s.storage.EstimateCleanup()
+
+	resp := map[string]interface{}{
+		"camera_online":    cameraOnline,
+		"recording":        recStatus,
+		"disk_usage":       usage,
+		"memory_usage":     memUsage,
+		"cpu_usage":        cpuUsage,
+		"cleanup_estimate": cleanupEstimate,
+		"latest_video":     latest,
+		"live_streaming":   s.live.IsRunning(),
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// --- Vídeos ---
+
+func (s *Server) handleListVideos(w http.ResponseWriter, r *http.Request) {
+	// se "date" for informado (formato YYYY-MM-DD), filtra gravações desse dia
+	if date := r.URL.Query().Get("date"); date != "" {
+		videos, err := s.db.ListVideosByDate(date)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, videos)
+		return
+	}
+
+	limit := 50
+	offset := 0
+	if v := r.URL.Query().Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			limit = n
+		}
+	}
+	if v := r.URL.Query().Get("offset"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			offset = n
+		}
+	}
+	videos, err := s.db.ListVideos(limit, offset)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, videos)
+}
+
+// handleListRecordingDates retorna as datas (YYYY-MM-DD) que possuem gravação, usado para marcar no calendário do frontend quais dias têm vídeo disponível.
+func (s *Server) handleListRecordingDates(w http.ResponseWriter, r *http.Request) {
+	dates, err := s.db.RecordingDates()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, dates)
+}
+
+func (s *Server) handleGetVideo(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "id inválido"})
+		return
+	}
+	video, err := s.db.GetVideo(id)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "vídeo não encontrado"})
+		return
+	}
+	writeJSON(w, http.StatusOK, video)
+}
+
+func (s *Server) handleDeleteVideo(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "id inválido"})
+		return
+	}
+	if err := s.storage.DeleteVideo(id); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "excluído"})
+}
+
+func (s *Server) handleStreamVideo(w http.ResponseWriter, r *http.Request) {
+	filename := r.PathValue("filename")
+	// evita path traversal
+	if strings.Contains(filename, "..") || strings.ContainsAny(filename, "/\\") {
+		http.Error(w, "nome de arquivo inválido", http.StatusBadRequest)
+		return
+	}
+	video, err := s.db.GetVideoByFilename(filename)
+	if err != nil {
+		http.Error(w, "vídeo não encontrado", http.StatusNotFound)
+		return
+	}
+	if _, err := os.Stat(video.Path); err != nil {
+		http.Error(w, "arquivo não encontrado no disco", http.StatusNotFound)
+		return
+	}
+	http.ServeFile(w, r, video.Path)
+}
+
+// --- Live view (HLS) ---
+
+func (s *Server) handleLivePlaylist(w http.ResponseWriter, r *http.Request) {
+	if err := s.live.Touch(); err != nil {
+		http.Error(w, "erro ao iniciar stream ao vivo: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	path := filepath.Join(s.cfg.Storage.Path, "hls", "live.m3u8")
+
+	// o ffmpeg leva alguns segundos para gerar os primeiros segmentos e a playlist; espera até ~8s antes de desistir, em vez de falhar na hora.
+	deadline := time.Now().Add(8 * time.Second)
+	for {
+		if _, err := os.Stat(path); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			http.Error(w, "stream ainda iniciando, tente novamente em instantes", http.StatusServiceUnavailable)
+			return
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+
+	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+	w.Header().Set("Cache-Control", "no-cache")
+	http.ServeFile(w, r, path)
+}
+
+func (s *Server) handleLiveSegment(w http.ResponseWriter, r *http.Request) {
+	segment := r.PathValue("segment")
+	isValid := strings.HasSuffix(segment, ".m4s") || strings.HasSuffix(segment, ".mp4")
+	if !isValid || strings.Contains(segment, "..") {
+		http.Error(w, "segmento inválido", http.StatusBadRequest)
+		return
+	}
+	s.live.Touch()
+	path := filepath.Join(s.cfg.Storage.Path, "hls", segment)
+	w.Header().Set("Content-Type", "video/mp4")
+	http.ServeFile(w, r, path)
+}
+
+/* handleLiveMJPEG serve a visualização ao vivo via MJPEG (multipart HTTP),
+alternativa mais simples e universalmente compatível ao HLS: sem HLS.js,
+sem MediaSource, sem container de vídeo — só uma sequência de JPEGs que
+qualquer navegador exibe direto numa tag <img>. Sem áudio. 
+Um processo ffmpeg é criado por conexão e encerrado quando o cliente sai. */
+func (s *Server) handleLiveMJPEG(w http.ResponseWriter, r *http.Request) {
+	args := []string{
+		"-rtsp_transport", "tcp",
+		"-fflags", "+genpts",
+		"-i", s.cfg.Camera.RTSP,
+		"-vf", "scale=-2:480,fps=8",
+		"-q:v", "5",
+		"-f", "mpjpeg",
+		"-boundary_tag", "ffmpeg",
+		"pipe:1",
+	}
+	cmd := exec.CommandContext(r.Context(), "ffmpeg", args...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		http.Error(w, "erro ao preparar stream MJPEG: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "multipart/x-mixed-replace; boundary=ffmpeg")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.WriteHeader(http.StatusOK)
+
+	if err := cmd.Start(); err != nil {
+		log.Printf("[live-mjpeg] erro ao iniciar ffmpeg: %v", err)
+		return
+	}
+	log.Printf("[live-mjpeg] ffmpeg iniciado (pid=%d) para %s", cmd.Process.Pid, r.RemoteAddr)
+
+	flusher, canFlush := w.(http.Flusher)
+	buf := make([]byte, 32*1024)
+	for {
+		n, readErr := stdout.Read(buf)
+		if n > 0 {
+			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
+				break // cliente desconectou
+			}
+			if canFlush {
+				flusher.Flush()
+			}
+		}
+		if readErr != nil {
+			break
+		}
+	}
+
+	cmd.Wait()
+	log.Printf("[live-mjpeg] conexão encerrada (%s)", r.RemoteAddr)
+}

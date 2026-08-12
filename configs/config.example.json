@@ -1,0 +1,19 @@
+{
+  "camera": {
+    "name": "camera-01",
+    "rtsp": "rtsp://usuario:senha@IP_DA_CAMERA:554"
+  },
+  "storage": {
+    "path": "/srv/camera",
+    "max_usage": 50,
+    "target_low": 40,
+    "segment_minutes": 10
+  },
+  "server": {
+    "port": 8080
+  },
+  "auth": {
+    "username": "admin",
+    "password_hash": "GERE_COM_A_FERRAMENTA_hashgen"
+  }
+}

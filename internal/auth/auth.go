@@ -1,0 +1,178 @@
+package auth
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	pbkdf2Iterations = 100_000
+	saltBytes        = 16
+	sessionTTL       = 24 * time.Hour
+	cookieName       = "camera_session"
+)
+
+// --- Hash de senha (PBKDF2-HMAC-SHA256 implementado com a stdlib do Go) --- 
+
+func pbkdf2(password, salt []byte, iterations, keyLen int) []byte {
+	h := hmac.New(sha256.New, password)
+	hashLen := h.Size()
+	numBlocks := (keyLen + hashLen - 1) / hashLen
+
+	var dk []byte
+	for block := 1; block <= numBlocks; block++ {
+		h.Reset()
+		h.Write(salt)
+		var blockIndex [4]byte
+		blockIndex[0] = byte(block >> 24)
+		blockIndex[1] = byte(block >> 16)
+		blockIndex[2] = byte(block >> 8)
+		blockIndex[3] = byte(block)
+		h.Write(blockIndex[:])
+		u := h.Sum(nil)
+
+		t := make([]byte, len(u))
+		copy(t, u)
+
+		for i := 1; i < iterations; i++ {
+			h.Reset()
+			h.Write(u)
+			u = h.Sum(nil)
+			for j := range t {
+				t[j] ^= u[j]
+			}
+		}
+		dk = append(dk, t...)
+	}
+	return dk[:keyLen]
+}
+
+// HashPassword gera um hash no formato "pbkdf2$iterations$salt_hex$hash_hex"
+func HashPassword(password string) (string, error) {
+	salt := make([]byte, saltBytes)
+	if _, err := rand.Read(salt); err != nil {
+		return "", err
+	}
+	hash := pbkdf2([]byte(password), salt, pbkdf2Iterations, 32)
+	return fmt.Sprintf("pbkdf2$%d$%s$%s", pbkdf2Iterations, hex.EncodeToString(salt), hex.EncodeToString(hash)), nil
+}
+
+// VerifyPassword compara a senha informada com o hash armazenado.
+func VerifyPassword(password, encoded string) bool {
+	parts := strings.Split(encoded, "$")
+	if len(parts) != 4 || parts[0] != "pbkdf2" {
+		return false
+	}
+	var iterations int
+	fmt.Sscanf(parts[1], "%d", &iterations)
+	salt, err := hex.DecodeString(parts[2])
+	if err != nil {
+		return false
+	}
+	expected, err := hex.DecodeString(parts[3])
+	if err != nil {
+		return false
+	}
+	computed := pbkdf2([]byte(password), salt, iterations, len(expected))
+	return subtle.ConstantTimeCompare(computed, expected) == 1
+}
+
+// --- Sessões ---
+
+type session struct {
+	username  string
+	expiresAt time.Time
+}
+
+type Manager struct {
+	username     string
+	passwordHash string
+
+	mu       sync.Mutex
+	sessions map[string]session
+}
+
+func NewManager(username, passwordHash string) *Manager {
+	return &Manager{
+		username:     username,
+		passwordHash: passwordHash,
+		sessions:     make(map[string]session),
+	}
+}
+
+func (m *Manager) Login(username, password string) (string, error) {
+	if username != m.username || !VerifyPassword(password, m.passwordHash) {
+		return "", errors.New("usuário ou senha inválidos")
+	}
+	token := make([]byte, 32)
+	if _, err := rand.Read(token); err != nil {
+		return "", err
+	}
+	tokenStr := base64.URLEncoding.EncodeToString(token)
+
+	m.mu.Lock()
+	m.sessions[tokenStr] = session{username: username, expiresAt: time.Now().Add(sessionTTL)}
+	m.mu.Unlock()
+
+	return tokenStr, nil
+}
+
+func (m *Manager) Logout(token string) {
+	m.mu.Lock()
+	delete(m.sessions, token)
+	m.mu.Unlock()
+}
+
+func (m *Manager) Validate(token string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.sessions[token]
+	if !ok || time.Now().After(s.expiresAt) {
+		delete(m.sessions, token)
+		return false
+	}
+	return true
+}
+
+func (m *Manager) SetCookie(w http.ResponseWriter, token string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     cookieName,
+		Value:    token,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		Expires:  time.Now().Add(sessionTTL),
+	})
+}
+
+func (m *Manager) ClearCookie(w http.ResponseWriter) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     cookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+	})
+}
+
+// Middleware protege rotas exigindo sessão válida via cookie.
+func (m *Manager) Middleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cookie, err := r.Cookie(cookieName)
+		if err != nil || !m.Validate(cookie.Value) {
+			http.Error(w, `{"error":"não autenticado"}`, http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
