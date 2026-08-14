@@ -29,6 +29,7 @@ type AuthConfig struct {
 }
 
 type Config struct {
+	WakeMAC string        `json:"wake_mac"`
 	Camera  CameraConfig  `json:"camera"`
 	Storage StorageConfig `json:"storage"`
 	Server  ServerConfig  `json:"server"`

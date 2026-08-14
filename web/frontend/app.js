@@ -288,6 +288,23 @@
     img.src = ""; // encerra a conexão HTTP, o que mata o ffmpeg no servidor
   }
 
+// --- Wake-on-LAN ---
+async function wakePC() {
+  try {
+    const res = await fetch("/api/wake", {
+      method: "POST"
+    });
+
+    if (res.ok) {
+      alert("PC acordado!");
+    } else {
+      const data = await res.json().catch(() => ({}));
+      alert(data.error || "Falha ao acordar o PC.");
+    }
+  } catch (e) {
+    alert("Erro de conexão com o servidor.");
+  }
+}
   // --- Init ---
   checkAuth();
 })();

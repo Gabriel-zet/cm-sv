@@ -12,6 +12,7 @@
   "server": {
     "port": 8080
   },
+  "wake_mac": "MAC_ADDRESS_DO_PC",
   "auth": {
     "username": "admin",
     "password_hash": "GERE_COM_A_FERRAMENTA_hashgen"

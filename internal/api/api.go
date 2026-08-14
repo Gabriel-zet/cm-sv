@@ -10,7 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
+	
 	"camera-server/internal/auth"
 	"camera-server/internal/config"
 	"camera-server/internal/database"
@@ -51,9 +51,11 @@ func (s *Server) Routes() http.Handler {
 	protected.HandleFunc("GET /camera/live.m3u8", s.handleLivePlaylist)
 	protected.HandleFunc("GET /camera/{segment}", s.handleLiveSegment)
 	protected.HandleFunc("GET /camera/live.mjpg", s.handleLiveMJPEG)
+	protected.HandleFunc("POST /api/wake", s.WakeHandler)
 	mux.Handle("/api/status", s.authMgr.Middleware(protected))
 	mux.Handle("/api/videos", s.authMgr.Middleware(protected))
 	mux.Handle("/api/videos/", s.authMgr.Middleware(protected))
+	mux.Handle("/api/wake", s.authMgr.Middleware(protected))
 	mux.Handle("/stream/", s.authMgr.Middleware(protected))
 	mux.Handle("/camera/", s.authMgr.Middleware(protected))
 
@@ -257,11 +259,14 @@ func (s *Server) handleLiveSegment(w http.ResponseWriter, r *http.Request) {
 	http.ServeFile(w, r, path)
 }
 
-/* handleLiveMJPEG serve a visualização ao vivo via MJPEG (multipart HTTP),
+/*
+	handleLiveMJPEG serve a visualização ao vivo via MJPEG (multipart HTTP),
+
 alternativa mais simples e universalmente compatível ao HLS: sem HLS.js,
 sem MediaSource, sem container de vídeo — só uma sequência de JPEGs que
-qualquer navegador exibe direto numa tag <img>. Sem áudio. 
-Um processo ffmpeg é criado por conexão e encerrado quando o cliente sai. */
+qualquer navegador exibe direto numa tag <img>. Sem áudio.
+Um processo ffmpeg é criado por conexão e encerrado quando o cliente sai.
+*/
 func (s *Server) handleLiveMJPEG(w http.ResponseWriter, r *http.Request) {
 	args := []string{
 		"-rtsp_transport", "tcp",
