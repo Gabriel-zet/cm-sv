@@ -70,7 +70,7 @@ func main() {
 	go st.RunIndexer(ctx, 30*time.Second)
 	go st.RunCleanupLoop(ctx, 2*time.Minute)
 
-	frontendDir := "web/frontend"
+	frontendDir := "web/frontend/dist"
 	srv := api.NewServer(cfg, db, st, rec, live, authMgr, frontendDir)
 
 	httpServer := &http.Server{

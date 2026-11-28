@@ -16,8 +16,9 @@ rodando 24/7 em notebook antigo com Debian headless.
 - `internal/auth`: login com sessão via cookie; senha com hash PBKDF2-HMAC-SHA256
   (implementado só com a stdlib, sem dependências externas de criptografia).
 - `internal/monitor`: checagem simples de conectividade TCP com a câmera.
-- `web/frontend`: interface web responsiva (vanilla JS, sem build step) com
-  dashboard, lista de gravações, player e visualização ao vivo via HLS.
+- `web/frontend`: interface web responsiva em React/TypeScript, compilada pelo
+  Vite para `web/frontend/dist`, com dashboard, lista de gravações, player e
+  visualização ao vivo via HLS.
 
 ## Requisitos no servidor (o notebook)
 
@@ -29,10 +30,24 @@ O binário final não precisa do Go instalado, apenas do `ffmpeg` e das libs
 padrão do sistema (o driver SQLite usa cgo, então é preciso ter `libc`/`gcc`
 disponíveis na hora de compilar, mas não em tempo de execução).
 
+Node.js e npm são necessários somente para compilar o frontend React. O
+servidor Go em produção não precisa do Node.js: ele serve os arquivos já
+gerados em `web/frontend/dist`.
+
 ## Build
+
+Compile o frontend antes de compilar e executar o servidor Go:
 
 ```bash
 cd camera-server
+cd web/frontend && npm ci && npm run build
+cd ../..
+```
+
+O comando gera `web/frontend/dist`, que deve existir ao iniciar o servidor.
+Depois compile o backend:
+
+```bash
 export GOPROXY=direct GOSUMDB=off   # necessário só se o proxy padrão do Go não for acessível
 go mod tidy
 CGO_ENABLED=1 go build -o camera-server ./cmd/server
@@ -61,10 +76,15 @@ A interface fica em `http://IP_DO_NOTEBOOK:8080` dentro da rede local.
 
 ## Rodando como serviço (systemd)
 
+Gere o frontend com `cd web/frontend && npm ci && npm run build` antes de
+copiar os arquivos de implantação. O conteúdo de `web/frontend/dist` não é
+versionado no Git e precisa ser incluído no pacote de deploying.
+
 ```bash
 sudo useradd -r -s /usr/sbin/nologin camera
-sudo mkdir -p /opt/camera-server /srv/camera
-sudo cp -r camera-server web configs /opt/camera-server/    # ajuste conforme sua estrutura de build
+sudo mkdir -p /opt/camera-server /srv/camera /opt/camera-server/web/frontend/dist
+sudo cp -r camera-server configs /opt/camera-server/
+sudo cp -r web/frontend/dist/. /opt/camera-server/web/frontend/dist/
 sudo chown -R camera:camera /opt/camera-server /srv/camera
 
 sudo cp deploy/camera-server.service /etc/systemd/system/
