@@ -14,6 +14,16 @@ export function LiveView({ active }: LiveViewProps) {
   const [mode, setMode] = useState<LiveMode>("mjpeg");
   const [streamError, setStreamError] = useState<StreamError>(null);
 
+  const releaseMedia = () => {
+    imageRef.current?.removeAttribute("src");
+    const video = videoRef.current;
+    if (video) {
+      video.pause();
+      video.removeAttribute("src");
+      video.load();
+    }
+  };
+
   useEffect(() => {
     const image = imageRef.current;
     const video = videoRef.current;
@@ -78,7 +88,10 @@ export function LiveView({ active }: LiveViewProps) {
           data-testid="live-player"
           hidden={!active || mode !== "mjpeg" || streamError !== null}
           onError={() => {
-            if (active && mode === "mjpeg") setStreamError("connection");
+            if (active && mode === "mjpeg") {
+              releaseMedia();
+              setStreamError("connection");
+            }
           }}
           ref={imageRef}
         />
@@ -90,7 +103,10 @@ export function LiveView({ active }: LiveViewProps) {
           hidden={!active || mode !== "hls" || streamError !== null}
           muted
           onError={() => {
-            if (active && mode === "hls") setStreamError("connection");
+            if (active && mode === "hls") {
+              releaseMedia();
+              setStreamError("connection");
+            }
           }}
           playsInline
           ref={videoRef}

@@ -18,9 +18,11 @@ beforeEach(() => {
 describe("LiveView", () => {
   it("explains when the active camera stream cannot be loaded", () => {
     render(<LiveView active />);
-    fireEvent.error(screen.getByTestId("live-player"));
+    const image = screen.getByTestId("live-player");
+    fireEvent.error(image);
 
     expect(screen.getByRole("status")).toHaveTextContent("Não foi possível conectar à transmissão ao vivo.");
+    expect(image).not.toHaveAttribute("src");
   });
 
   it("starts MJPEG only while active and clears the source when inactive", () => {
@@ -77,6 +79,22 @@ describe("LiveView", () => {
 
     rerender(<LiveView active={false} />);
 
+    expect(video).not.toHaveAttribute("src");
+    expect(pause).toHaveBeenCalled();
+    expect(load).toHaveBeenCalled();
+  });
+
+  it("releases the HLS player when the stream errors", () => {
+    vi.spyOn(HTMLMediaElement.prototype, "canPlayType").mockReturnValue("probably");
+    render(<LiveView active />);
+    fireEvent.click(screen.getByRole("tab", { name: "HLS" }));
+
+    const video = screen.getByTestId("live-video") as HTMLVideoElement;
+    const pause = vi.spyOn(video, "pause").mockImplementation(() => undefined);
+    const load = vi.spyOn(video, "load").mockImplementation(() => undefined);
+    fireEvent.error(video);
+
+    expect(screen.getByRole("status")).toHaveTextContent("Não foi possível conectar à transmissão ao vivo.");
     expect(video).not.toHaveAttribute("src");
     expect(pause).toHaveBeenCalled();
     expect(load).toHaveBeenCalled();
