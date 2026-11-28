@@ -76,7 +76,7 @@ A interface fica em `http://IP_DO_NOTEBOOK:8080` dentro da rede local.
 
 ## Rodando como serviço (systemd)
 
-Gere o frontend com `cd web/frontend && npm ci && npm run build` antes de
+Gere o frontend com `(cd web/frontend && npm ci && npm run build)` antes de
 copiar os arquivos de implantação. O conteúdo de `web/frontend/dist` não é
 versionado no Git e precisa ser incluído no pacote de deploying.
 
