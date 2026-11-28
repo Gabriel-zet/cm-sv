@@ -1,5 +1,8 @@
 import { useState } from "react";
 import GradientWaves from "@/components/GradientWaves";
+import { DashboardView } from "@/components/dashboard/DashboardView";
+import { LiveView } from "@/components/live/LiveView";
+import { RecordingsView } from "@/components/recordings/RecordingsView";
 import { Navigation, type AppView } from "@/components/layout/Navigation";
 
 type AppShellProps = {
@@ -57,10 +60,11 @@ export function AppShell({ onLogout }: AppShellProps) {
               <p className="eyebrow">VISÃO GERAL</p>
               <h1>{VIEW_LABELS[selectedView]}</h1>
             </div>
-            <div aria-live="polite" className="view-placeholder">
-              <span className="placeholder-indicator" />
-              <p>Esta visualização estará disponível em breve.</p>
+            <div hidden={selectedView !== "dashboard"}>
+              <DashboardView />
             </div>
+            {selectedView === "live" && <LiveView active />}
+            {selectedView === "recordings" && <RecordingsView />}
           </section>
         </main>
 

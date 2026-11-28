@@ -1,4 +1,4 @@
-import type { StatusResponse } from "@/types/api";
+import type { StatusResponse, Video } from "@/types/api";
 
 type UnauthorizedListener = () => void;
 const unauthorizedListeners = new Set<UnauthorizedListener>();
@@ -83,4 +83,33 @@ export async function getStatus(): Promise<StatusResponse> {
   const response = await apiFetch("/api/status");
   if (!response.ok) throw await responseError(response, "Não foi possível verificar a sessão");
   return (await response.json()) as StatusResponse;
+}
+
+export async function getRecordings(date: string): Promise<Video[]> {
+  const response = await apiFetch(`/api/videos?date=${date}`);
+  if (!response.ok) throw await responseError(response, "Não foi possível carregar as gravações");
+  const payload: unknown = await response.json();
+  return Array.isArray(payload) ? (payload as Video[]) : [];
+}
+
+export async function deleteVideo(id: number): Promise<void> {
+  const response = await apiFetch(`/api/videos/${id}`, { method: "DELETE" });
+  if (!response.ok) throw await responseError(response, "Não foi possível excluir a gravação");
+}
+
+export async function wakeComputer(): Promise<void> {
+  const response = await apiFetch("/api/wake", { method: "POST" });
+  if (!response.ok) throw await responseError(response, "Falha ao acordar o computador");
+}
+
+export function getLiveMjpegUrl(timestamp = Date.now()): string {
+  return `/camera/live.mjpg?t=${timestamp}`;
+}
+
+export function getLiveHlsUrl(): string {
+  return "/camera/live.m3u8";
+}
+
+export function streamUrl(filename: string): string {
+  return `/stream/${encodeURIComponent(filename)}`;
 }
