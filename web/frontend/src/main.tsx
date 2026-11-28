@@ -1,17 +1,29 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
+import { AppShell } from "@/components/layout/AppShell";
+import { LoginView } from "@/components/auth/LoginView";
+import { useAuth } from "@/hooks/useAuth";
 import "./index.css";
 
 function App() {
-  return (
-    <main className="mx-auto flex min-h-screen max-w-3xl flex-col justify-center gap-3 px-6 py-12">
-      <h1 className="text-3xl font-semibold tracking-tight">Frontend scaffold</h1>
-      <p className="text-muted-foreground">
-        React, Vite, Tailwind CSS, and shadcn Base UI are ready.
-      </p>
-    </main>
-  );
+  const auth = useAuth();
+
+  if (auth.state === "checking") {
+    return (
+      <main aria-live="polite" className="auth-checking" role="status">
+        Verificando sessão…
+      </main>
+    );
+  }
+
+  if (auth.state === "anonymous") {
+    return <LoginView onLogin={auth.login} />;
+  }
+
+  return <AppShell onLogout={auth.logout} />;
 }
+
+document.documentElement.classList.add("dark");
 
 const rootElement = document.getElementById("root");
 
