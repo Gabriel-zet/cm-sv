@@ -18,16 +18,17 @@ export function VideoPlayerModal({ filename, onClose }: VideoPlayerModalProps) {
   const [closing, setClosing] = useState(false);
 
   useEffect(() => {
-    if (videoRef.current) videoRef.current.src = streamUrl(filename);
+    const video = videoRef.current;
+    if (video) video.src = streamUrl(filename);
     const frame = requestAnimationFrame(() => setOpen(true));
     closeButtonRef.current?.focus();
     return () => {
       cancelAnimationFrame(frame);
       if (closingTimer.current !== null) clearTimeout(closingTimer.current);
-      if (videoRef.current) {
-        videoRef.current.pause();
-        videoRef.current.removeAttribute("src");
-        videoRef.current.load();
+      if (video) {
+        video.pause();
+        video.removeAttribute("src");
+        video.load();
       }
     };
   }, []);

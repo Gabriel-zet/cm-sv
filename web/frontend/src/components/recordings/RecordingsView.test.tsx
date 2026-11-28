@@ -3,7 +3,7 @@
 import "@testing-library/jest-dom/vitest";
 import { StrictMode } from "react";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RecordingsView } from "./RecordingsView";
 
 const maliciousName = '<img src=x onerror="alert(1)">.mp4';
@@ -22,6 +22,11 @@ function successfulFetch() {
     headers: { "Content-Type": "application/json" },
   });
 }
+
+beforeEach(() => {
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => undefined);
+  vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => undefined);
+});
 
 afterEach(() => {
   cleanup();
