@@ -1,1 +1,4 @@
 configs/config.json
+
+/web/frontend/node_modules/
+/web/frontend/dist/
