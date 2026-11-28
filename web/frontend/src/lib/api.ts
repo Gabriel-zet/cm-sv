@@ -1,5 +1,13 @@
 import type { StatusResponse } from "@/types/api";
 
+type UnauthorizedListener = () => void;
+const unauthorizedListeners = new Set<UnauthorizedListener>();
+
+export function subscribeToUnauthorized(listener: UnauthorizedListener): () => void {
+  unauthorizedListeners.add(listener);
+  return () => unauthorizedListeners.delete(listener);
+}
+
 export class ApiError extends Error {
   readonly status: number;
 
@@ -20,12 +28,17 @@ export async function apiFetch(
     headers.set("Content-Type", "application/json");
   }
 
-  return fetch(path, {
+  const response = await fetch(path, {
     ...init,
     method: init.method ?? "GET",
     headers,
     credentials: init.credentials ?? "include",
   });
+
+  if (response.status === 401) {
+    unauthorizedListeners.forEach((listener) => listener());
+  }
+  return response;
 }
 
 async function responseError(response: Response, fallback: string): Promise<ApiError> {
