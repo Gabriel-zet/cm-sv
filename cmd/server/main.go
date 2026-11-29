@@ -96,6 +96,5 @@ func main() {
 	cancel()
 	rec.Stop()
 	live.Stop()
-	live.Stop()
 	log.Println("encerrado com sucesso")
 }

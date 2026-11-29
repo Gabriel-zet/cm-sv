@@ -221,41 +221,96 @@ func (s *Server) handleStreamVideo(w http.ResponseWriter, r *http.Request) {
 
 // --- Live view (HLS) ---
 
+func hlsPlaylistReady(hlsDir, playlistPath string) bool {
+	data, err := os.ReadFile(playlistPath)
+	if err != nil || len(data) == 0 {
+		return false
+	}
+	content := string(data)
+	if !strings.Contains(content, "#EXTM3U") {
+		return false
+	}
+
+	hasSegment := false
+	for _, rawLine := range strings.Split(content, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "#EXT-X-MAP:URI=") {
+			uri := strings.TrimPrefix(line, "#EXT-X-MAP:URI=")
+			uri = strings.Trim(uri, "\"")
+			if uri != "" {
+				info, err := os.Stat(filepath.Join(hlsDir, filepath.Base(uri)))
+				if err != nil || info.Size() == 0 {
+					return false
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasSuffix(line, ".m4s") || strings.HasSuffix(line, ".ts") || strings.HasSuffix(line, ".mp4") {
+			info, err := os.Stat(filepath.Join(hlsDir, filepath.Base(line)))
+			if err == nil && info.Size() > 0 {
+				hasSegment = true
+			}
+		}
+	}
+	return hasSegment
+}
+
 func (s *Server) handleLivePlaylist(w http.ResponseWriter, r *http.Request) {
 	if err := s.live.Touch(); err != nil {
 		http.Error(w, "erro ao iniciar stream ao vivo: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	path := filepath.Join(s.cfg.Storage.Path, "hls", "live.m3u8")
+	hlsDir := filepath.Join(s.cfg.Storage.Path, "hls")
+	path := filepath.Join(hlsDir, "live.m3u8")
 
-	// o ffmpeg leva alguns segundos para gerar os primeiros segmentos e a playlist; espera até ~8s antes de desistir, em vez de falhar na hora.
-	deadline := time.Now().Add(8 * time.Second)
-	for {
-		if _, err := os.Stat(path); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
+	// o ffmpeg leva alguns segundos para gerar init.mp4, os primeiros segmentos e uma playlist válida;
+	// espera até ~8s respeitando cancelamento do cliente.
+	deadline := time.NewTimer(8 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+
+	for !hlsPlaylistReady(hlsDir, path) {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-deadline.C:
 			http.Error(w, "stream ainda iniciando, tente novamente em instantes", http.StatusServiceUnavailable)
 			return
+		case <-ticker.C:
 		}
-		time.Sleep(300 * time.Millisecond)
 	}
 
 	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
-	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 	http.ServeFile(w, r, path)
 }
 
 func (s *Server) handleLiveSegment(w http.ResponseWriter, r *http.Request) {
 	segment := r.PathValue("segment")
-	isValid := strings.HasSuffix(segment, ".m4s") || strings.HasSuffix(segment, ".mp4")
-	if !isValid || strings.Contains(segment, "..") {
+	isValidExt := strings.HasSuffix(segment, ".m4s") || strings.HasSuffix(segment, ".mp4")
+	if segment == "" || !isValidExt || strings.Contains(segment, "..") || strings.ContainsAny(segment, "/\\%") || filepath.Base(segment) != segment {
 		http.Error(w, "segmento inválido", http.StatusBadRequest)
 		return
 	}
 	s.live.Touch()
 	path := filepath.Join(s.cfg.Storage.Path, "hls", segment)
-	w.Header().Set("Content-Type", "video/mp4")
+	if _, err := os.Stat(path); err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	if strings.HasSuffix(segment, ".m4s") {
+		w.Header().Set("Content-Type", "video/iso.segment")
+	} else {
+		w.Header().Set("Content-Type", "video/mp4")
+	}
+	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 	http.ServeFile(w, r, path)
 }
 
