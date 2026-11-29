@@ -134,9 +134,12 @@ done
 	}
 	readStreamChunk(t, resp2.Body)
 
-	waitForPIDCount(t, pidFile, 2, 2*time.Second)
+	waitForPIDCount(t, pidFile, 1, 2*time.Second)
+	if pids := readAllPIDs(pidFile); len(pids) != 1 {
+		t.Fatalf("expected 1 shared ffmpeg process for 2 concurrent clients, got %d (%v)", len(pids), pids)
+	}
 
-	// 3rd concurrent client must be rejected with 503 without spawning a 3rd ffmpeg.
+	// 3rd concurrent client must be rejected with 503 without spawning another ffmpeg.
 	ctx3, cancel3 := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel3()
 	req3, err := http.NewRequestWithContext(ctx3, http.MethodGet, ts.URL+"/camera/live.mjpg", nil)
@@ -153,8 +156,8 @@ done
 	if resp3.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("client 3: expected 503 Service Unavailable when 2 clients active, got %d", resp3.StatusCode)
 	}
-	if pids := readAllPIDs(pidFile); len(pids) != 2 {
-		t.Fatalf("expected still 2 ffmpeg processes after rejected 3rd client, got %d (%v)", len(pids), pids)
+	if pids := readAllPIDs(pidFile); len(pids) != 1 {
+		t.Fatalf("expected still 1 shared ffmpeg process after rejected 3rd client, got %d (%v)", len(pids), pids)
 	}
 
 	// Close client 1 to free a slot, then verify a new client can connect.

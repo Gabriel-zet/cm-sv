@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -264,5 +265,43 @@ sleep 30
 				t.Errorf("handleLiveSegment(%q): expected 400, got %d", seg, rr.Code)
 			}
 		})
+	}
+}
+
+func TestHandleHealthRequiresAuthAndReportsMetrics(t *testing.T) {
+	srv, cookie, _ := newTestLiveServer(t)
+	handler := srv.Routes()
+
+	// Unauthenticated request must return 401.
+	reqUnauth := httptest.NewRequest(http.MethodGet, "/api/health", nil)
+	rrUnauth := httptest.NewRecorder()
+	handler.ServeHTTP(rrUnauth, reqUnauth)
+	if rrUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /api/health without cookie: expected 401, got %d", rrUnauth.Code)
+	}
+
+	// Authenticated request must return 200 with safe health JSON.
+	req := httptest.NewRequest(http.MethodGet, "/api/health", nil)
+	req.AddCookie(cookie)
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /api/health with cookie: expected 200, got %d (body=%q)", rr.Code, rr.Body.String())
+	}
+
+	var payload map[string]interface{}
+	if err := json.Unmarshal(rr.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("invalid JSON from /api/health: %v", err)
+	}
+	if payload["status"] != "ok" {
+		t.Errorf("expected status=ok, got %v", payload["status"])
+	}
+	for _, key := range []string{"recording_running", "live_hls_running", "live_mjpeg_clients", "uptime_seconds"} {
+		if _, ok := payload[key]; !ok {
+			t.Errorf("expected key %q in /api/health response, got %v", key, payload)
+		}
+	}
+	if strings.Contains(rr.Body.String(), "pass_test") {
+		t.Fatalf("/api/health leaked credentials: %q", rr.Body.String())
 	}
 }

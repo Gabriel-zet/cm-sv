@@ -1,17 +1,14 @@
 package api
 
 import (
-	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
-	"syscall"
 	"time"
 
 	"camera-server/internal/auth"
@@ -24,71 +21,43 @@ import (
 
 const defaultMaxMJPEGClients = 2
 
-type mjpegSession struct {
-	cancel context.CancelFunc
-	done   chan struct{}
-}
-
 type Server struct {
-	cfg      *config.Config
-	db       *database.DB
-	storage  *storage.Manager
-	recorder *recorder.Recorder
-	live     *recorder.LiveHLS
-	authMgr  *auth.Manager
-	frontend string
-	mjpegSem chan struct{}
-
-	mjpegMu     sync.Mutex
-	mjpegSeq    uint64
-	mjpegActive map[uint64]mjpegSession
+	cfg       *config.Config
+	db        *database.DB
+	storage   *storage.Manager
+	recorder  *recorder.Recorder
+	live      *recorder.LiveHLS
+	mjpeg     *recorder.LiveMJPEG
+	authMgr   *auth.Manager
+	frontend  string
+	startedAt time.Time
 }
 
 func NewServer(cfg *config.Config, db *database.DB, st *storage.Manager, rec *recorder.Recorder, live *recorder.LiveHLS, authMgr *auth.Manager, frontendDir string) *Server {
+	var rtspURL string
+	if cfg != nil {
+		rtspURL = cfg.Camera.RTSP
+	}
 	return &Server{
-		cfg:         cfg,
-		db:          db,
-		storage:     st,
-		recorder:    rec,
-		live:        live,
-		authMgr:     authMgr,
-		frontend:    frontendDir,
-		mjpegSem:    make(chan struct{}, defaultMaxMJPEGClients),
-		mjpegActive: make(map[uint64]mjpegSession),
+		cfg:       cfg,
+		db:        db,
+		storage:   st,
+		recorder:  rec,
+		live:      live,
+		mjpeg:     recorder.NewLiveMJPEG(rtspURL, defaultMaxMJPEGClients),
+		authMgr:   authMgr,
+		frontend:  frontendDir,
+		startedAt: time.Now(),
 	}
 }
 
-func (s *Server) registerMJPEG(cancel context.CancelFunc, done chan struct{}) uint64 {
-	s.mjpegMu.Lock()
-	defer s.mjpegMu.Unlock()
-	if s.mjpegActive == nil {
-		s.mjpegActive = make(map[uint64]mjpegSession)
+// StopLive encerra quaisquer streams ao vivo (HLS e MJPEG) de forma determinística.
+func (s *Server) StopLive() {
+	if s.mjpeg != nil {
+		s.mjpeg.Stop()
 	}
-	s.mjpegSeq++
-	id := s.mjpegSeq
-	s.mjpegActive[id] = mjpegSession{cancel: cancel, done: done}
-	return id
-}
-
-func (s *Server) unregisterMJPEG(id uint64) {
-	s.mjpegMu.Lock()
-	delete(s.mjpegActive, id)
-	s.mjpegMu.Unlock()
-}
-
-func (s *Server) stopAllMJPEG() {
-	s.mjpegMu.Lock()
-	sessions := make([]mjpegSession, 0, len(s.mjpegActive))
-	for _, sess := range s.mjpegActive {
-		sessions = append(sessions, sess)
-	}
-	s.mjpegMu.Unlock()
-
-	for _, sess := range sessions {
-		sess.cancel()
-	}
-	for _, sess := range sessions {
-		<-sess.done
+	if s.live != nil {
+		s.live.Stop()
 	}
 }
 
@@ -101,6 +70,7 @@ func (s *Server) Routes() http.Handler {
 
 	// rotas protegidas
 	protected := http.NewServeMux()
+	protected.HandleFunc("GET /api/health", s.handleHealth)
 	protected.HandleFunc("GET /api/status", s.handleStatus)
 	protected.HandleFunc("GET /api/videos", s.handleListVideos)
 	protected.HandleFunc("GET /api/videos/dates", s.handleListRecordingDates)
@@ -111,6 +81,7 @@ func (s *Server) Routes() http.Handler {
 	protected.HandleFunc("GET /camera/{segment}", s.handleLiveSegment)
 	protected.HandleFunc("GET /camera/live.mjpg", s.handleLiveMJPEG)
 	protected.HandleFunc("POST /api/wake", s.WakeHandler)
+	mux.Handle("/api/health", s.authMgr.Middleware(protected))
 	mux.Handle("/api/status", s.authMgr.Middleware(protected))
 	mux.Handle("/api/videos", s.authMgr.Middleware(protected))
 	mux.Handle("/api/videos/", s.authMgr.Middleware(protected))
@@ -198,7 +169,27 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
-// --- Status ---
+// --- Status & Health ---
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	recRunning := false
+	if s.recorder != nil {
+		recRunning = s.recorder.GetStatus().Running
+	}
+	hlsRunning := s.live != nil && s.live.IsRunning()
+	mjpegClients := 0
+	if s.mjpeg != nil {
+		mjpegClients = s.mjpeg.ClientCount()
+	}
+
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"status":             "ok",
+		"recording_running":  recRunning,
+		"live_hls_running":   hlsRunning,
+		"live_mjpeg_clients": mjpegClients,
+		"uptime_seconds":     int64(time.Since(s.startedAt).Seconds()),
+	})
+}
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	recStatus := s.recorder.GetStatus()
@@ -208,16 +199,23 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	memUsage := monitor.GetMemoryUsage()
 	cpuUsage := monitor.GetCPUUsage()
 	cleanupEstimate := s.storage.EstimateCleanup()
+	liveStreaming := (s.live != nil && s.live.IsRunning()) || (s.mjpeg != nil && s.mjpeg.IsRunning())
+	mjpegClients := 0
+	if s.mjpeg != nil {
+		mjpegClients = s.mjpeg.ClientCount()
+	}
 
 	resp := map[string]interface{}{
-		"camera_online":    cameraOnline,
-		"recording":        recStatus,
-		"disk_usage":       usage,
-		"memory_usage":     memUsage,
-		"cpu_usage":        cpuUsage,
-		"cleanup_estimate": cleanupEstimate,
-		"latest_video":     latest,
-		"live_streaming":   s.live.IsRunning(),
+		"camera_online":      cameraOnline,
+		"recording":          recStatus,
+		"disk_usage":         usage,
+		"memory_usage":       memUsage,
+		"cpu_usage":          cpuUsage,
+		"cleanup_estimate":   cleanupEstimate,
+		"latest_video":       latest,
+		"live_streaming":     liveStreaming,
+		"live_mjpeg_clients": mjpegClients,
+		"uptime_seconds":     int64(time.Since(s.startedAt).Seconds()),
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -355,10 +353,10 @@ func hlsPlaylistReady(hlsDir, playlistPath string) bool {
 }
 
 func (s *Server) handleLivePlaylist(w http.ResponseWriter, r *http.Request) {
-	// Libera conexões MJPEG ativas antes de abrir o FFmpeg HLS para não exceder
+	// Libera o hub MJPEG ativo antes de abrir o FFmpeg HLS para não exceder
 	// o limite de sessões RTSP simultâneas da câmera (recorder + 1 live).
-	if !s.live.IsRunning() {
-		s.stopAllMJPEG()
+	if !s.live.IsRunning() && s.mjpeg != nil {
+		s.mjpeg.Stop()
 	}
 	if err := s.live.Touch(); err != nil {
 		http.Error(w, "erro ao iniciar stream ao vivo: "+err.Error(), http.StatusInternalServerError)
@@ -415,115 +413,54 @@ func (s *Server) handleLiveSegment(w http.ResponseWriter, r *http.Request) {
 /*
 	handleLiveMJPEG serve a visualização ao vivo via MJPEG (multipart HTTP),
 
-alternativa mais simples e universalmente compatível ao HLS: sem HLS.js,
-sem MediaSource, sem container de vídeo — só uma sequência de JPEGs que
-qualquer navegador exibe direto numa tag <img>. Sem áudio.
-Um processo ffmpeg é criado por conexão e encerrado quando o cliente sai.
+alternativa mais simples e universalmente compatível ao HLS: sem MediaSource,
+sem container de vídeo — só uma sequência de JPEGs que qualquer navegador exibe
+direto numa tag <img>. Sem áudio.
+Um único processo ffmpeg é compartilhado entre os clientes MJPEG conectados
+(respeitando o limite configurado) e encerrado quando o último cliente sai.
 */
 func (s *Server) handleLiveMJPEG(w http.ResponseWriter, r *http.Request) {
-	if s.mjpegSem != nil {
-		select {
-		case s.mjpegSem <- struct{}{}:
-			defer func() { <-s.mjpegSem }()
-		default:
-			http.Error(w, "limite de transmissões ao vivo atingido, tente novamente em instantes", http.StatusServiceUnavailable)
-			return
-		}
-	}
-
 	// Encerra o FFmpeg HLS antes de iniciar MJPEG para liberar a vaga RTSP na câmera.
 	if s.live != nil {
 		s.live.Stop()
 	}
 
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
-
-	done := make(chan struct{})
-	sessionID := s.registerMJPEG(cancel, done)
-	defer func() {
-		s.unregisterMJPEG(sessionID)
-		close(done)
-	}()
-
-	args := []string{
-		"-rtsp_transport", "tcp",
-		"-timeout", "10000000",
-		"-fflags", "+genpts",
-		"-i", s.cfg.Camera.RTSP,
-		"-vf", "scale=-2:480,fps=8",
-		"-q:v", "5",
-		"-f", "mpjpeg",
-		"-boundary_tag", "ffmpeg",
-		"pipe:1",
-	}
-	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Setpgid:   true,
-		Pdeathsig: syscall.SIGTERM,
-	}
-	cmd.Cancel = func() error {
-		if cmd.Process == nil {
-			return nil
-		}
-		return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
-	}
-	cmd.WaitDelay = 2 * time.Second
-
-	stdout, err := cmd.StdoutPipe()
+	frames, unsubscribe, err := s.mjpeg.Subscribe()
 	if err != nil {
-		http.Error(w, "erro ao preparar stream MJPEG", http.StatusInternalServerError)
-		return
-	}
-
-	if err := cmd.Start(); err != nil {
-		log.Printf("[live-mjpeg] erro ao iniciar ffmpeg: %v", err)
+		if errors.Is(err, recorder.ErrMJPEGClientLimitReached) {
+			http.Error(w, "limite de transmissões ao vivo atingido, tente novamente em instantes", http.StatusServiceUnavailable)
+			return
+		}
+		log.Printf("[live-mjpeg] erro ao iniciar stream compartilhado: %v", err)
 		http.Error(w, "erro ao iniciar stream MJPEG", http.StatusInternalServerError)
 		return
 	}
+	defer unsubscribe()
 
-	pid := cmd.Process.Pid
-	log.Printf("[live-mjpeg] ffmpeg iniciado (pid=%d) para %s", pid, r.RemoteAddr)
-
-	killTimerStop := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			timer := time.NewTimer(2 * time.Second)
-			defer timer.Stop()
-			select {
-			case <-timer.C:
-				_ = syscall.Kill(-pid, syscall.SIGKILL)
-			case <-killTimerStop:
-			}
-		case <-killTimerStop:
-		}
-	}()
+	log.Printf("[live-mjpeg] cliente conectado (%s, ativos=%d)", r.RemoteAddr, s.mjpeg.ClientCount())
 
 	w.Header().Set("Content-Type", "multipart/x-mixed-replace; boundary=ffmpeg")
 	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 	w.WriteHeader(http.StatusOK)
 
 	flusher, canFlush := w.(http.Flusher)
-	buf := make([]byte, 32*1024)
 	for {
-		n, readErr := stdout.Read(buf)
-		if n > 0 {
-			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
-				cancel()
-				break // cliente desconectou
+		select {
+		case <-r.Context().Done():
+			log.Printf("[live-mjpeg] cliente desconectado (%s)", r.RemoteAddr)
+			return
+		case frame, ok := <-frames:
+			if !ok {
+				log.Printf("[live-mjpeg] stream encerrado (%s)", r.RemoteAddr)
+				return
+			}
+			if _, writeErr := w.Write(frame); writeErr != nil {
+				log.Printf("[live-mjpeg] erro de escrita para %s, encerrando", r.RemoteAddr)
+				return
 			}
 			if canFlush {
 				flusher.Flush()
 			}
 		}
-		if readErr != nil {
-			break
-		}
 	}
-
-	cancel()
-	_ = cmd.Wait()
-	close(killTimerStop)
-	log.Printf("[live-mjpeg] conexão encerrada (%s)", r.RemoteAddr)
 }

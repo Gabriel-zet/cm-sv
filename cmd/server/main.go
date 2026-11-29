@@ -95,6 +95,6 @@ func main() {
 	httpServer.Shutdown(shutdownCtx)
 	cancel()
 	rec.Stop()
-	live.Stop()
+	srv.StopLive()
 	log.Println("encerrado com sucesso")
 }
