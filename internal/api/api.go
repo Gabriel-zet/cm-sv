@@ -225,6 +225,14 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListVideos(w http.ResponseWriter, r *http.Request) {
 	// se "date" for informado (formato YYYY-MM-DD), filtra gravações desse dia
 	if date := r.URL.Query().Get("date"); date != "" {
+		if len(date) != 10 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "formato de data inválido (use YYYY-MM-DD)"})
+			return
+		}
+		if _, err := time.Parse("2006-01-02", date); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "formato de data inválido (use YYYY-MM-DD)"})
+			return
+		}
 		videos, err := s.db.ListVideosByDate(date)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -234,15 +242,19 @@ func (s *Server) handleListVideos(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	const maxVideosLimit = 200
 	limit := 50
 	offset := 0
 	if v := r.URL.Query().Get("limit"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			limit = n
 		}
 	}
+	if limit > maxVideosLimit {
+		limit = maxVideosLimit
+	}
 	if v := r.URL.Query().Get("offset"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
 			offset = n
 		}
 	}

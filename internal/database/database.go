@@ -40,6 +40,7 @@ func Open(path string) (*DB, error) {
 		status TEXT DEFAULT 'complete'
 	);
 	CREATE INDEX IF NOT EXISTS idx_videos_created_at ON videos(created_at);
+	CREATE INDEX IF NOT EXISTS idx_videos_status_created_at ON videos(status, created_at);
 	`
 	if _, err := conn.Exec(schema); err != nil {
 		return nil, fmt.Errorf("erro ao criar schema: %w", err)
@@ -158,7 +159,7 @@ func (d *DB) RecordingDates() ([]string, error) {
 func (d *DB) GetVideo(id int64) (*Video, error) {
 	var v Video
 	err := d.conn.QueryRow(
-		`SELECT id, filename, path, created_at, duration, size, status FROM videos WHERE id = ?`, id,
+		`SELECT id, filename, path, created_at, duration, size, status FROM videos WHERE id = ? AND status != 'deleted'`, id,
 	).Scan(&v.ID, &v.Filename, &v.Path, &v.CreatedAt, &v.Duration, &v.Size, &v.Status)
 	if err != nil {
 		return nil, err
@@ -169,12 +170,33 @@ func (d *DB) GetVideo(id int64) (*Video, error) {
 func (d *DB) GetVideoByFilename(filename string) (*Video, error) {
 	var v Video
 	err := d.conn.QueryRow(
-		`SELECT id, filename, path, created_at, duration, size, status FROM videos WHERE filename = ?`, filename,
+		`SELECT id, filename, path, created_at, duration, size, status FROM videos WHERE filename = ? AND status != 'deleted'`, filename,
 	).Scan(&v.ID, &v.Filename, &v.Path, &v.CreatedAt, &v.Duration, &v.Size, &v.Status)
 	if err != nil {
 		return nil, err
 	}
 	return &v, nil
+}
+
+// ListActiveVideos retorna todos os vídeos não deletados para reconciliação com o disco.
+func (d *DB) ListActiveVideos() ([]Video, error) {
+	rows, err := d.conn.Query(
+		`SELECT id, filename, path, created_at, duration, size, status FROM videos WHERE status != 'deleted'`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var videos []Video
+	for rows.Next() {
+		var v Video
+		if err := rows.Scan(&v.ID, &v.Filename, &v.Path, &v.CreatedAt, &v.Duration, &v.Size, &v.Status); err != nil {
+			return nil, err
+		}
+		videos = append(videos, v)
+	}
+	return videos, rows.Err()
 }
 
 func (d *DB) MarkDeleted(id int64) error {

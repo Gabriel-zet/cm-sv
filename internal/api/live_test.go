@@ -305,3 +305,17 @@ func TestHandleHealthRequiresAuthAndReportsMetrics(t *testing.T) {
 		t.Fatalf("/api/health leaked credentials: %q", rr.Body.String())
 	}
 }
+
+func TestHandleListVideosValidatesDateParameter(t *testing.T) {
+	srv, cookie, _ := newTestLiveServer(t)
+	handler := srv.Routes()
+
+	req := httptest.NewRequest(http.MethodGet, "/api/videos?date=invalid-date", nil)
+	req.AddCookie(cookie)
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("GET /api/videos?date=invalid-date: expected 400, got %d (body=%q)", rr.Code, rr.Body.String())
+	}
+}
