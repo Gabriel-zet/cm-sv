@@ -1,4 +1,4 @@
-import Hls from "hls.js";
+import type Hls from "hls.js";
 import { useEffect, useRef, useState } from "react";
 import { LensSelector, type LensView } from "@/components/shared/LensSelector";
 import { getLiveHlsUrl, getLiveMjpegUrl } from "@/lib/api";
@@ -41,6 +41,7 @@ export function LiveView({ active }: LiveViewProps) {
   useEffect(() => {
     const image = imageRef.current;
     const video = videoRef.current;
+    let cancelled = false;
 
     setStreamError(null);
     if (hlsRef.current) {
@@ -59,45 +60,54 @@ export function LiveView({ active }: LiveViewProps) {
     if (mode === "mjpeg" && image) {
       image.src = getLiveMjpegUrl();
     } else if (mode === "hls" && video) {
-      if (Hls.isSupported()) {
-        const hls = new Hls({
-          lowLatencyMode: false,
-          liveSyncDurationCount: 2,
-          manifestLoadingMaxRetry: 4,
-          manifestLoadingRetryDelay: 500,
-          xhrSetup(xhr) {
-            xhr.withCredentials = true;
-          },
-        });
-        hlsRef.current = hls;
+      void import("hls.js")
+        .then(({ default: HlsLib }) => {
+          if (cancelled) return;
+          if (HlsLib.isSupported()) {
+            const hls = new HlsLib({
+              lowLatencyMode: false,
+              liveSyncDurationCount: 2,
+              manifestLoadingMaxRetry: 4,
+              manifestLoadingRetryDelay: 500,
+              xhrSetup(xhr) {
+                xhr.withCredentials = true;
+              },
+            });
+            hlsRef.current = hls;
 
-        let recoveredMediaError = false;
-        hls.on(Hls.Events.MANIFEST_PARSED, () => {
-          void video.play().catch(() => undefined);
-        });
-        hls.on(Hls.Events.ERROR, (_event, data) => {
-          if (!data.fatal) return;
-          if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !recoveredMediaError) {
-            recoveredMediaError = true;
-            hls.recoverMediaError();
-            return;
+            let recoveredMediaError = false;
+            hls.on(HlsLib.Events.MANIFEST_PARSED, () => {
+              void video.play().catch(() => undefined);
+            });
+            hls.on(HlsLib.Events.ERROR, (_event, data) => {
+              if (!data.fatal) return;
+              if (data.type === HlsLib.ErrorTypes.MEDIA_ERROR && !recoveredMediaError) {
+                recoveredMediaError = true;
+                hls.recoverMediaError();
+                return;
+              }
+              releaseMedia();
+              setStreamError("connection");
+            });
+
+            hls.loadSource(getLiveHlsUrl());
+            hls.attachMedia(video);
+          } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
+            video.src = getLiveHlsUrl();
+            video.load();
+          } else {
+            setStreamError("hls-unsupported");
           }
-          releaseMedia();
-          setStreamError("connection");
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setStreamError("connection");
+          }
         });
-
-        hls.loadSource(getLiveHlsUrl());
-        hls.attachMedia(video);
-      } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
-        video.src = getLiveHlsUrl();
-        video.load();
-      } else {
-        setStreamError("hls-unsupported");
-        return;
-      }
     }
 
     return () => {
+      cancelled = true;
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;

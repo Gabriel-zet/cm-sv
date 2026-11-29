@@ -10,16 +10,21 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
 const (
-	pbkdf2Iterations = 100_000
-	saltBytes        = 16
-	sessionTTL       = 24 * time.Hour
-	cookieName       = "camera_session"
+	pbkdf2Iterations    = 100_000
+	minPBKDF2Iterations = 1_000
+	maxPBKDF2Iterations = 10_000_000
+	saltBytes           = 16
+	minSaltBytes        = 8
+	derivedKeyBytes     = 32
+	sessionTTL          = 24 * time.Hour
+	cookieName          = "camera_session"
 )
 
 // --- Hash de senha (PBKDF2-HMAC-SHA256 implementado com a stdlib do Go) --- 
@@ -73,14 +78,16 @@ func VerifyPassword(password, encoded string) bool {
 	if len(parts) != 4 || parts[0] != "pbkdf2" {
 		return false
 	}
-	var iterations int
-	fmt.Sscanf(parts[1], "%d", &iterations)
+	iterations, err := strconv.Atoi(parts[1])
+	if err != nil || iterations < minPBKDF2Iterations || iterations > maxPBKDF2Iterations {
+		return false
+	}
 	salt, err := hex.DecodeString(parts[2])
-	if err != nil {
+	if err != nil || len(salt) < minSaltBytes {
 		return false
 	}
 	expected, err := hex.DecodeString(parts[3])
-	if err != nil {
+	if err != nil || len(expected) != derivedKeyBytes {
 		return false
 	}
 	computed := pbkdf2([]byte(password), salt, iterations, len(expected))
@@ -111,7 +118,9 @@ func NewManager(username, passwordHash string) *Manager {
 }
 
 func (m *Manager) Login(username, password string) (string, error) {
-	if username != m.username || !VerifyPassword(password, m.passwordHash) {
+	passOK := VerifyPassword(password, m.passwordHash)
+	userOK := subtle.ConstantTimeCompare([]byte(username), []byte(m.username)) == 1
+	if !userOK || !passOK {
 		return "", errors.New("usuário ou senha inválidos")
 	}
 	token := make([]byte, 32)
@@ -119,9 +128,15 @@ func (m *Manager) Login(username, password string) (string, error) {
 		return "", err
 	}
 	tokenStr := base64.URLEncoding.EncodeToString(token)
+	now := time.Now()
 
 	m.mu.Lock()
-	m.sessions[tokenStr] = session{username: username, expiresAt: time.Now().Add(sessionTTL)}
+	for k, s := range m.sessions {
+		if now.After(s.expiresAt) {
+			delete(m.sessions, k)
+		}
+	}
+	m.sessions[tokenStr] = session{username: username, expiresAt: now.Add(sessionTTL)}
 	m.mu.Unlock()
 
 	return tokenStr, nil

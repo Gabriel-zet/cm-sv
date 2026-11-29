@@ -74,6 +74,11 @@ func (m *Manager) indexOnce() {
 	}
 
 	const segmentGuard = 20 * time.Second
+	segMin := m.segmentMinutes
+	if segMin <= 0 {
+		segMin = 10
+	}
+	staleBrokenWindow := time.Duration(segMin+2) * time.Minute
 
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".mp4") {
@@ -91,15 +96,20 @@ func (m *Manager) indexOnce() {
 		}
 
 		info, err := entry.Info()
-		if err != nil {
+		if err != nil || info.Size() == 0 {
 			continue
 		}
-		if time.Since(info.ModTime()) < segmentGuard {
+		age := time.Since(info.ModTime())
+		if age < segmentGuard {
 			continue
 		}
 
 		fullPath := filepath.Join(m.dir, filename)
-		duration := probeDuration(fullPath)
+		duration, probeOK := probeDuration(fullPath)
+		if !probeOK && age < staleBrokenWindow {
+			// Segmento ainda aberto pelo FFmpeg (ex.: sem moov atom); aguarda finalizar.
+			continue
+		}
 		createdAt := parseTimestampFromFilename(filename, info.ModTime())
 
 		_, err = m.db.InsertVideo(&database.Video{
@@ -116,6 +126,23 @@ func (m *Manager) indexOnce() {
 		}
 		log.Printf("[storage] indexado: %s (%.1fMB, %ds)", filename, float64(info.Size())/1024/1024, duration)
 	}
+
+	m.reconcileMissingFiles()
+}
+
+func (m *Manager) reconcileMissingFiles() {
+	active, err := m.db.ListActiveVideos()
+	if err != nil {
+		log.Printf("[storage] erro ao listar vídeos ativos para reconciliação: %v", err)
+		return
+	}
+	for _, v := range active {
+		if _, err := os.Stat(v.Path); os.IsNotExist(err) {
+			if markErr := m.db.MarkDeleted(v.ID); markErr == nil {
+				log.Printf("[storage] arquivo ausente reconciliado como removido: %s", v.Filename)
+			}
+		}
+	}
 }
 
 // parseTimestampFromFilename tenta extrair a data/hora do nome no formato 2026-07-11_20-40-00.mp4; caso falhe, usa a data de modificação do arquivo.
@@ -128,7 +155,7 @@ func parseTimestampFromFilename(filename string, fallback time.Time) time.Time {
 	return t
 }
 
-func probeDuration(path string) int {
+func probeDuration(path string) (int, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -141,7 +168,7 @@ func probeDuration(path string) int {
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil {
-		return 0
+		return 0, false
 	}
 
 	var result struct {
@@ -150,13 +177,13 @@ func probeDuration(path string) int {
 		} `json:"format"`
 	}
 	if err := json.Unmarshal(out.Bytes(), &result); err != nil {
-		return 0
+		return 0, false
 	}
 	d, err := strconv.ParseFloat(result.Format.Duration, 64)
-	if err != nil {
-		return 0
+	if err != nil || d < 0 {
+		return 0, false
 	}
-	return int(d)
+	return int(d), true
 }
 
 // RunCleanupLoop verifica periodicamente o uso de disco e aplica a política de retenção: quando ultrapassa maxUsage%, apaga os vídeos mais antigos

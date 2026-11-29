@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import Hls from "hls.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LiveView } from "./LiveView";
@@ -46,7 +46,7 @@ describe("LiveView", () => {
     expect(screen.getByRole("tab", { name: "HLS" })).toHaveAttribute("aria-selected", "false");
   });
 
-  it("switches to native HLS and clears the MJPEG source when hls.js is not supported", () => {
+  it("switches to native HLS and clears the MJPEG source when hls.js is not supported", async () => {
     vi.spyOn(Hls, "isSupported").mockReturnValue(false);
     vi.spyOn(HTMLMediaElement.prototype, "canPlayType").mockReturnValue("probably");
     render(<LiveView active />);
@@ -55,11 +55,13 @@ describe("LiveView", () => {
     fireEvent.click(screen.getByRole("tab", { name: "HLS" }));
 
     expect(image).not.toHaveAttribute("src");
-    expect(screen.getByTestId("live-video")).toHaveAttribute("src", "/camera/live.m3u8");
+    await waitFor(() => {
+      expect(screen.getByTestId("live-video")).toHaveAttribute("src", "/camera/live.m3u8");
+    });
     expect(screen.getByTestId("live-video")).toHaveAttribute("autoplay");
   });
 
-  it("uses hls.js via MSE when supported and destroys it on cleanup or switch", () => {
+  it("uses hls.js via MSE when supported and destroys it on cleanup or switch", async () => {
     vi.spyOn(Hls, "isSupported").mockReturnValue(true);
     const loadSource = vi.spyOn(Hls.prototype, "loadSource").mockImplementation(() => undefined);
     const attachMedia = vi.spyOn(Hls.prototype, "attachMedia").mockImplementation(() => undefined);
@@ -70,33 +72,41 @@ describe("LiveView", () => {
 
     const video = screen.getByTestId("live-video");
     expect(screen.getByTestId("live-player")).not.toHaveAttribute("src");
-    expect(loadSource).toHaveBeenCalledWith("/camera/live.m3u8");
+    await waitFor(() => {
+      expect(loadSource).toHaveBeenCalledWith("/camera/live.m3u8");
+    });
     expect(attachMedia).toHaveBeenCalledWith(video);
 
     rerender(<LiveView active={false} />);
     expect(destroy).toHaveBeenCalled();
   });
 
-  it("explains when neither hls.js nor native HLS is available without removing MJPEG", () => {
+  it("explains when neither hls.js nor native HLS is available without removing MJPEG", async () => {
     vi.spyOn(Hls, "isSupported").mockReturnValue(false);
     vi.spyOn(HTMLMediaElement.prototype, "canPlayType").mockReturnValue("");
     render(<LiveView active />);
 
     fireEvent.click(screen.getByRole("tab", { name: "HLS" }));
-    expect(screen.getByRole("status")).toHaveTextContent("HLS não é suportado");
+    await waitFor(() => {
+      expect(screen.getByRole("status")).toHaveTextContent("HLS não é suportado");
+    });
     expect(screen.getByTestId("live-video")).not.toHaveAttribute("src");
 
     fireEvent.click(screen.getByRole("tab", { name: "MJPEG" }));
     expect(screen.getByTestId("live-player").getAttribute("src")).toMatch(/^\/camera\/live\.mjpg\?t=\d+$/);
   });
 
-  it("clears the selected video source when the live view becomes inactive", () => {
+  it("clears the selected video source when the live view becomes inactive", async () => {
     vi.spyOn(Hls, "isSupported").mockReturnValue(false);
     vi.spyOn(HTMLMediaElement.prototype, "canPlayType").mockReturnValue("probably");
     const { rerender } = render(<LiveView active />);
 
     fireEvent.click(screen.getByRole("tab", { name: "HLS" }));
     const video = screen.getByTestId("live-video") as HTMLVideoElement;
+    await waitFor(() => {
+      expect(video).toHaveAttribute("src", "/camera/live.m3u8");
+    });
+
     const pause = vi.spyOn(video, "pause").mockImplementation(() => undefined);
     const load = vi.spyOn(video, "load").mockImplementation(() => undefined);
 
@@ -107,13 +117,17 @@ describe("LiveView", () => {
     expect(load).toHaveBeenCalled();
   });
 
-  it("releases the HLS player when the stream errors", () => {
+  it("releases the HLS player when the stream errors", async () => {
     vi.spyOn(Hls, "isSupported").mockReturnValue(false);
     vi.spyOn(HTMLMediaElement.prototype, "canPlayType").mockReturnValue("probably");
     render(<LiveView active />);
     fireEvent.click(screen.getByRole("tab", { name: "HLS" }));
 
     const video = screen.getByTestId("live-video") as HTMLVideoElement;
+    await waitFor(() => {
+      expect(video).toHaveAttribute("src", "/camera/live.m3u8");
+    });
+
     const pause = vi.spyOn(video, "pause").mockImplementation(() => undefined);
     const load = vi.spyOn(video, "load").mockImplementation(() => undefined);
     fireEvent.error(video);
