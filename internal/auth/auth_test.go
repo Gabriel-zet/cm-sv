@@ -1,6 +1,8 @@
 package auth
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 )
@@ -85,5 +87,26 @@ func TestSessionLifecycleAndExpiredCleanup(t *testing.T) {
 	m.mu.Unlock()
 	if exists {
 		t.Fatalf("expected expired session to be purged from sessions map on Login")
+	}
+}
+
+func TestSetCookieForRequestSetsSecureOnlyOnHTTPS(t *testing.T) {
+	m := NewManager("admin", "")
+
+	rrHTTP := httptest.NewRecorder()
+	reqHTTP := httptest.NewRequest(http.MethodPost, "http://localhost:8080/api/login", nil)
+	m.SetCookieForRequest(rrHTTP, reqHTTP, "tok1")
+	cookiesHTTP := rrHTTP.Result().Cookies()
+	if len(cookiesHTTP) != 1 || cookiesHTTP[0].Secure {
+		t.Fatalf("expected non-Secure cookie on plain HTTP, got %+v", cookiesHTTP)
+	}
+
+	rrHTTPS := httptest.NewRecorder()
+	reqHTTPS := httptest.NewRequest(http.MethodPost, "http://localhost:8080/api/login", nil)
+	reqHTTPS.Header.Set("X-Forwarded-Proto", "https")
+	m.SetCookieForRequest(rrHTTPS, reqHTTPS, "tok2")
+	cookiesHTTPS := rrHTTPS.Result().Cookies()
+	if len(cookiesHTTPS) != 1 || !cookiesHTTPS[0].Secure {
+		t.Fatalf("expected Secure cookie when X-Forwarded-Proto=https, got %+v", cookiesHTTPS)
 	}
 }

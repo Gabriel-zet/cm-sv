@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -90,7 +91,18 @@ func (s *Server) Routes() http.Handler {
 	mux.Handle("/camera/", s.authMgr.Middleware(protected))
 
 	// frontend estático (a própria página de login também fica aqui o JS do frontend trata o redirecionamento se não autenticado)
-	mux.Handle("/", http.FileServer(http.Dir(s.frontend)))
+	_ = mime.AddExtensionType(".webmanifest", "application/manifest+json")
+	fileServer := http.FileServer(http.Dir(s.frontend))
+	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/sw.js":
+			w.Header().Set("Cache-Control", "no-cache")
+		case "/manifest.webmanifest":
+			w.Header().Set("Content-Type", "application/manifest+json")
+			w.Header().Set("Cache-Control", "no-cache")
+		}
+		fileServer.ServeHTTP(w, r)
+	}))
 
 	return withLogging(mux)
 }
@@ -157,7 +169,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
 		return
 	}
-	s.authMgr.SetCookie(w, token)
+	s.authMgr.SetCookieForRequest(w, r, token)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
@@ -165,7 +177,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if cookie, err := r.Cookie("camera_session"); err == nil {
 		s.authMgr.Logout(cookie.Value)
 	}
-	s.authMgr.ClearCookie(w)
+	s.authMgr.ClearCookieForRequest(w, r)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 

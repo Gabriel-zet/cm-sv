@@ -23,6 +23,27 @@ export function LiveView({ active }: LiveViewProps) {
   const [mode, setMode] = useState<LiveMode>("mjpeg");
   const [lens, setLens] = useState<LensView>("full");
   const [streamError, setStreamError] = useState<StreamError>(null);
+  const [pageVisible, setPageVisible] = useState(
+    () => typeof document === "undefined" || document.visibilityState !== "hidden",
+  );
+  const streamActive = active && pageVisible;
+
+  useEffect(() => {
+    const syncVisibility = () => {
+      setPageVisible(document.visibilityState !== "hidden");
+    };
+    const handlePageHide = () => setPageVisible(false);
+    const handlePageShow = () => setPageVisible(document.visibilityState !== "hidden");
+
+    document.addEventListener("visibilitychange", syncVisibility);
+    window.addEventListener("pagehide", handlePageHide);
+    window.addEventListener("pageshow", handlePageShow);
+    return () => {
+      document.removeEventListener("visibilitychange", syncVisibility);
+      window.removeEventListener("pagehide", handlePageHide);
+      window.removeEventListener("pageshow", handlePageShow);
+    };
+  }, []);
 
   const releaseMedia = () => {
     if (hlsRef.current) {
@@ -55,7 +76,7 @@ export function LiveView({ active }: LiveViewProps) {
       video.load();
     }
 
-    if (!active) return;
+    if (!streamActive) return;
 
     if (mode === "mjpeg" && image) {
       image.src = getLiveMjpegUrl();
@@ -119,7 +140,7 @@ export function LiveView({ active }: LiveViewProps) {
         video.load();
       }
     };
-  }, [active, mode]);
+  }, [streamActive, mode]);
 
   return (
     <div className="live-view">
@@ -155,9 +176,9 @@ export function LiveView({ active }: LiveViewProps) {
           alt="Transmissão ao vivo"
           className={`live-image lens-media--${lens}`}
           data-testid="live-player"
-          hidden={!active || mode !== "mjpeg" || streamError !== null}
+          hidden={!streamActive || mode !== "mjpeg" || streamError !== null}
           onError={() => {
-            if (active && mode === "mjpeg") {
+            if (streamActive && mode === "mjpeg") {
               releaseMedia();
               setStreamError("connection");
             }
@@ -169,10 +190,10 @@ export function LiveView({ active }: LiveViewProps) {
           className={`live-video lens-media--${lens}`}
           controls
           data-testid="live-video"
-          hidden={!active || mode !== "hls" || streamError !== null}
+          hidden={!streamActive || mode !== "hls" || streamError !== null}
           muted
           onError={() => {
-            if (active && mode === "hls") {
+            if (streamActive && mode === "hls") {
               releaseMedia();
               setStreamError("connection");
             }
@@ -180,7 +201,7 @@ export function LiveView({ active }: LiveViewProps) {
           playsInline
           ref={videoRef}
         />
-        {(!active || streamError) && (
+        {(!streamActive || streamError) && (
           <p aria-live="polite" className="live-inactive-message" role={streamError ? "status" : undefined}>
             {streamError === "hls-unsupported"
               ? "HLS não é suportado neste navegador. Selecione MJPEG."
