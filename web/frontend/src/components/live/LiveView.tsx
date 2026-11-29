@@ -1,3 +1,4 @@
+import Hls from "hls.js";
 import { useEffect, useRef, useState } from "react";
 import { getLiveHlsUrl, getLiveMjpegUrl } from "@/lib/api";
 
@@ -11,10 +12,15 @@ type StreamError = "connection" | "hls-unsupported" | null;
 export function LiveView({ active }: LiveViewProps) {
   const imageRef = useRef<HTMLImageElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const hlsRef = useRef<Hls | null>(null);
   const [mode, setMode] = useState<LiveMode>("mjpeg");
   const [streamError, setStreamError] = useState<StreamError>(null);
 
   const releaseMedia = () => {
+    if (hlsRef.current) {
+      hlsRef.current.destroy();
+      hlsRef.current = null;
+    }
     imageRef.current?.removeAttribute("src");
     const video = videoRef.current;
     if (video) {
@@ -29,6 +35,10 @@ export function LiveView({ active }: LiveViewProps) {
     const video = videoRef.current;
 
     setStreamError(null);
+    if (hlsRef.current) {
+      hlsRef.current.destroy();
+      hlsRef.current = null;
+    }
     image?.removeAttribute("src");
     if (video) {
       video.pause();
@@ -41,15 +51,49 @@ export function LiveView({ active }: LiveViewProps) {
     if (mode === "mjpeg" && image) {
       image.src = getLiveMjpegUrl();
     } else if (mode === "hls" && video) {
-      if (!video.canPlayType("application/vnd.apple.mpegurl")) {
+      if (Hls.isSupported()) {
+        const hls = new Hls({
+          lowLatencyMode: false,
+          liveSyncDurationCount: 2,
+          manifestLoadingMaxRetry: 4,
+          manifestLoadingRetryDelay: 500,
+          xhrSetup(xhr) {
+            xhr.withCredentials = true;
+          },
+        });
+        hlsRef.current = hls;
+
+        let recoveredMediaError = false;
+        hls.on(Hls.Events.MANIFEST_PARSED, () => {
+          void video.play().catch(() => undefined);
+        });
+        hls.on(Hls.Events.ERROR, (_event, data) => {
+          if (!data.fatal) return;
+          if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !recoveredMediaError) {
+            recoveredMediaError = true;
+            hls.recoverMediaError();
+            return;
+          }
+          releaseMedia();
+          setStreamError("connection");
+        });
+
+        hls.loadSource(getLiveHlsUrl());
+        hls.attachMedia(video);
+      } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
+        video.src = getLiveHlsUrl();
+        video.load();
+      } else {
         setStreamError("hls-unsupported");
         return;
       }
-      video.src = getLiveHlsUrl();
-      video.load();
     }
 
     return () => {
+      if (hlsRef.current) {
+        hlsRef.current.destroy();
+        hlsRef.current = null;
+      }
       image?.removeAttribute("src");
       if (video) {
         video.pause();

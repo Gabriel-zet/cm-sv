@@ -1,6 +1,7 @@
 package recorder
 
 import (
+	"bufio"
 	"context"
 	"fmt"
 	"log"
@@ -8,7 +9,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
+
+	"camera-server/internal/logrotate"
 )
 
 /*
@@ -22,6 +26,7 @@ type LiveHLS struct {
 	mu         sync.Mutex
 	cmd        *exec.Cmd
 	cancel     context.CancelFunc
+	done       chan struct{}
 	lastAccess time.Time
 	running    bool
 }
@@ -59,6 +64,9 @@ func (l *LiveHLS) startLocked() error {
 
 	args := []string{
 		"-rtsp_transport", "tcp",
+		"-timeout", "10000000",
+		"-analyzeduration", "1000000",
+		"-probesize", "1000000",
 		"-fflags", "+genpts",
 		"-i", l.rtspURL,
 		/* HEVC não é decodificado pela maioria dos navegadores (Chrome/Brave/Edge);
@@ -67,46 +75,106 @@ func (l *LiveHLS) startLocked() error {
 		"-c:v", "libx264",
 		"-preset", "ultrafast",
 		"-tune", "zerolatency",
+		"-pix_fmt", "yuv420p",
 		"-crf", "28",
 		"-vf", "scale=-2:480", // reduz resolução só no live view, para poupar CPU no notebook
 		"-g", "24",
 		"-c:a", "aac",
-		"-b:a", "32k",
+		"-ar", "44100",
+		"-ac", "1",
+		"-b:a", "64k",
 		"-f", "hls",
 		"-hls_time", "2",
 		"-hls_list_size", "6",
-		"-hls_flags", "delete_segments+omit_endlist+independent_segments",
+		"-hls_flags", "delete_segments+omit_endlist+independent_segments+temp_file",
 		"-hls_segment_type", "fmp4",
 		"-hls_fmp4_init_filename", "init.mp4",
 		"-hls_segment_filename", filepath.Join(l.hlsDir, "seg_%03d.m4s"),
 		playlist,
 	}
 	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Setpgid:   true,
+		Pdeathsig: syscall.SIGTERM,
+	}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+	}
+	cmd.WaitDelay = 2 * time.Second
 
-	logFile, err := os.OpenFile(l.logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	logWriter, err := logrotate.NewWriter(l.logPath, logrotate.DefaultMaxBytes)
 	if err != nil {
 		cancel()
 		return fmt.Errorf("erro ao abrir log do live: %w", err)
 	}
-	cmd.Stderr = logFile
+
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		cancel()
+		logWriter.Close()
+		return fmt.Errorf("erro ao preparar stderr do live: %w", err)
+	}
 
 	if err := cmd.Start(); err != nil {
 		cancel()
-		logFile.Close()
+		logWriter.Close()
 		return fmt.Errorf("erro ao iniciar ffmpeg (live): %w", err)
 	}
 
+	done := make(chan struct{})
 	l.cmd = cmd
 	l.cancel = cancel
+	l.done = done
 	l.running = true
 
-	log.Printf("[live] ffmpeg HLS iniciado (pid=%d)", cmd.Process.Pid)
+	pid := cmd.Process.Pid
+	log.Printf("[live] ffmpeg HLS iniciado (pid=%d)", pid)
 
 	go func() {
-		cmd.Wait()
-		logFile.Close()
+		defer close(done)
+		defer logWriter.Close()
+		defer cancel()
+
+		// Garante encerramento forçado do grupo de processos se ignorar SIGTERM
+		killTimerStop := make(chan struct{})
+		go func() {
+			select {
+			case <-ctx.Done():
+				timer := time.NewTimer(2 * time.Second)
+				defer timer.Stop()
+				select {
+				case <-timer.C:
+					_ = syscall.Kill(-pid, syscall.SIGKILL)
+				case <-killTimerStop:
+				}
+			case <-killTimerStop:
+			}
+		}()
+
+		scanner := bufio.NewScanner(stderr)
+		scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+		lineCount := 0
+		for scanner.Scan() {
+			logWriter.WriteLine(redactRTSP(scanner.Text(), l.rtspURL))
+			lineCount++
+			if lineCount%500 == 0 {
+				logWriter.Rotate()
+			}
+		}
+
+		_ = cmd.Wait()
+		close(killTimerStop)
+
 		l.mu.Lock()
-		l.running = false
+		if l.cmd == cmd {
+			l.running = false
+			l.cmd = nil
+			l.cancel = nil
+			l.done = nil
+		}
 		l.mu.Unlock()
 		log.Printf("[live] ffmpeg HLS encerrado")
 	}()
@@ -143,12 +211,17 @@ func (l *LiveHLS) IsRunning() bool {
 	return l.running
 }
 
-// Stop encerra o ffmpeg do live view, se estiver rodando. Deve ser chamado no shutdown do app para não deixar processo órfão.
+// Stop encerra o ffmpeg do live view, se estiver rodando, e aguarda seu término completo.
+// É idempotente e seguro para chamadas concorrentes.
 func (l *LiveHLS) Stop() {
 	l.mu.Lock()
 	cancel := l.cancel
+	done := l.done
 	l.mu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+	if done != nil {
+		<-done
 	}
 }

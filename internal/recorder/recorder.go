@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
 
 	"camera-server/internal/logrotate"
@@ -21,11 +22,20 @@ type Status struct {
 	LastError    string    `json:"last_error,omitempty"`
 }
 
+const (
+	defaultInitialBackoff = 2 * time.Second
+	defaultMaxBackoff     = 60 * time.Second
+	defaultStableDuration = 60 * time.Second
+)
+
 type Recorder struct {
-	rtspURL      string
-	outputDir    string
-	segmentMin   int
-	logPath      string
+	rtspURL        string
+	outputDir      string
+	segmentMin     int
+	logPath        string
+	initialBackoff time.Duration
+	maxBackoff     time.Duration
+	stableDuration time.Duration
 
 	mu           sync.Mutex
 	cmd          *exec.Cmd
@@ -41,61 +51,124 @@ type Recorder struct {
 
 func New(rtspURL, outputDir string, segmentMin int, logPath string) *Recorder {
 	return &Recorder{
-		rtspURL:    rtspURL,
-		outputDir:  outputDir,
-		segmentMin: segmentMin,
-		logPath:    logPath,
+		rtspURL:        rtspURL,
+		outputDir:      outputDir,
+		segmentMin:     segmentMin,
+		logPath:        logPath,
+		initialBackoff: defaultInitialBackoff,
+		maxBackoff:     defaultMaxBackoff,
+		stableDuration: defaultStableDuration,
 	}
 }
 
 // Start inicia o loop de supervisão do ffmpeg em background.
 // O loop reinicia o processo automaticamente caso ele termine.
 func (r *Recorder) Start() {
-	r.ctx, r.cancel = context.WithCancel(context.Background())
-	r.done = make(chan struct{})
-	go r.superviseLoop()
-}
-
-func (r *Recorder) Stop() {
+	r.mu.Lock()
 	if r.cancel != nil {
-		r.cancel()
+		r.mu.Unlock()
+		return
 	}
-	if r.done != nil {
-		<-r.done
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	r.ctx = ctx
+	r.cancel = cancel
+	r.done = done
+	r.mu.Unlock()
+
+	go r.superviseLoop(ctx, done)
+}
+
+// Stop encerra o loop de supervisão e aguarda o encerramento completo do ffmpeg.
+// É idempotente e seguro para chamadas concorrentes ou antes de Start.
+func (r *Recorder) Stop() {
+	r.mu.Lock()
+	cancel := r.cancel
+	done := r.done
+	r.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
 	}
 }
 
-func (r *Recorder) superviseLoop() {
-	defer close(r.done)
+func (r *Recorder) superviseLoop(ctx context.Context, done chan struct{}) {
+	defer func() {
+		r.mu.Lock()
+		r.running = false
+		r.cmd = nil
+		if r.done == done {
+			r.cancel = nil
+			r.done = nil
+			r.ctx = nil
+		}
+		r.mu.Unlock()
+		close(done)
+	}()
 
-	backoff := 2 * time.Second
-	const maxBackoff = 60 * time.Second
+	initialBackoff := r.initialBackoff
+	if initialBackoff <= 0 {
+		initialBackoff = defaultInitialBackoff
+	}
+	maxBackoff := r.maxBackoff
+	if maxBackoff <= 0 {
+		maxBackoff = defaultMaxBackoff
+	}
+	stableDuration := r.stableDuration
+	if stableDuration <= 0 {
+		stableDuration = defaultStableDuration
+	}
+
+	backoff := initialBackoff
 
 	for {
 		select {
-		case <-r.ctx.Done():
+		case <-ctx.Done():
 			return
 		default:
 		}
 
-		err := r.runFFmpeg()
-		if err != nil {
+		runStart := time.Now()
+		err := r.runFFmpeg(ctx)
+		runDuration := time.Since(runStart)
+
+		if ctx.Err() != nil {
 			r.mu.Lock()
-			r.lastError = err.Error()
 			r.running = false
-			r.restartCount++
+			r.cmd = nil
 			r.mu.Unlock()
-			log.Printf("[recorder] ffmpeg encerrou com erro: %v (tentativa %d)", err, r.restartCount)
+			return
+		}
+
+		if runDuration >= stableDuration {
+			backoff = initialBackoff
+		}
+
+		if err != nil {
+			safeErr := redactRTSP(err.Error(), r.rtspURL)
+			r.mu.Lock()
+			r.lastError = safeErr
+			r.running = false
+			r.cmd = nil
+			r.restartCount++
+			restarts := r.restartCount
+			r.mu.Unlock()
+			log.Printf("[recorder] ffmpeg encerrou com erro: %s (tentativa %d)", safeErr, restarts)
 		} else {
 			r.mu.Lock()
 			r.running = false
+			r.cmd = nil
 			r.restartCount++
+			restarts := r.restartCount
 			r.mu.Unlock()
-			log.Printf("[recorder] ffmpeg encerrou (tentativa %d)", r.restartCount)
+			log.Printf("[recorder] ffmpeg encerrou (tentativa %d)", restarts)
 		}
 
 		select {
-		case <-r.ctx.Done():
+		case <-ctx.Done():
 			return
 		case <-time.After(backoff):
 		}
@@ -108,7 +181,7 @@ func (r *Recorder) superviseLoop() {
 }
 
 // runFFmpeg executa o ffmpeg uma vez e bloqueia até ele terminar.
-func (r *Recorder) runFFmpeg() error {
+func (r *Recorder) runFFmpeg(ctx context.Context) error {
 	if err := os.MkdirAll(r.outputDir, 0755); err != nil {
 		return fmt.Errorf("erro ao criar diretório de saída: %w", err)
 	}
@@ -134,7 +207,18 @@ func (r *Recorder) runFFmpeg() error {
 		pattern,
 	}
 
-	cmd := exec.CommandContext(r.ctx, "ffmpeg", args...)
+	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Setpgid:   true,
+		Pdeathsig: syscall.SIGTERM,
+	}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+	}
+	cmd.WaitDelay = 2 * time.Second
 
 	logWriter, err := logrotate.NewWriter(r.logPath, logrotate.DefaultMaxBytes)
 	if err != nil {
@@ -151,6 +235,7 @@ func (r *Recorder) runFFmpeg() error {
 		return fmt.Errorf("erro ao iniciar ffmpeg: %w", err)
 	}
 
+	pid := cmd.Process.Pid
 	r.mu.Lock()
 	r.cmd = cmd
 	r.running = true
@@ -158,25 +243,40 @@ func (r *Recorder) runFFmpeg() error {
 	r.lastError = ""
 	r.mu.Unlock()
 
-	log.Printf("[recorder] ffmpeg iniciado (pid=%d)", cmd.Process.Pid)
+	log.Printf("[recorder] ffmpeg iniciado (pid=%d)", pid)
 
-	// copia stderr do ffmpeg para o arquivo de log, rotacionando por tamanho
-	// periodicamente (sessões de ffmpeg podem durar horas sem reiniciar)
-	scanner := bufio.NewScanner(stderr)
-	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	killTimerStop := make(chan struct{})
 	go func() {
-		lineCount := 0
-		for scanner.Scan() {
-			logWriter.WriteLine(scanner.Text())
-			lineCount++
-			if lineCount%500 == 0 {
-				logWriter.Rotate()
+		select {
+		case <-ctx.Done():
+			timer := time.NewTimer(2 * time.Second)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+				_ = syscall.Kill(-pid, syscall.SIGKILL)
+			case <-killTimerStop:
 			}
+		case <-killTimerStop:
 		}
 	}()
 
+	// copia stderr do ffmpeg para o arquivo de log antes de cmd.Wait(),
+	// redigindo URLs RTSP e garantindo que o log só feche após o fim da leitura.
+	scanner := bufio.NewScanner(stderr)
+	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	lineCount := 0
+	for scanner.Scan() {
+		logWriter.WriteLine(redactRTSP(scanner.Text(), r.rtspURL))
+		lineCount++
+		if lineCount%500 == 0 {
+			logWriter.Rotate()
+		}
+	}
+
 	err = cmd.Wait()
-	if r.ctx.Err() != nil {
+	close(killTimerStop)
+
+	if ctx.Err() != nil {
 		// encerrado intencionalmente (Stop chamado)
 		return nil
 	}
