@@ -247,9 +247,11 @@ button {
   display: flex;
   width: min(100%, 1440px);
   min-height: 100vh;
+  min-height: 100dvh;
   flex-direction: column;
   margin: 0 auto;
-  padding: 0 40px;
+  padding: env(safe-area-inset-top) max(40px, env(safe-area-inset-right)) env(safe-area-inset-bottom)
+    max(40px, env(safe-area-inset-left));
 }
 
 .app-header {

@@ -159,24 +159,45 @@ func (m *Manager) Validate(token string) bool {
 	return true
 }
 
+func isHTTPSRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil {
+		return true
+	}
+	return strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+}
+
 func (m *Manager) SetCookie(w http.ResponseWriter, token string) {
+	m.SetCookieForRequest(w, nil, token)
+}
+
+func (m *Manager) SetCookieForRequest(w http.ResponseWriter, r *http.Request, token string) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     cookieName,
 		Value:    token,
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   isHTTPSRequest(r),
 		SameSite: http.SameSiteStrictMode,
 		Expires:  time.Now().Add(sessionTTL),
 	})
 }
 
 func (m *Manager) ClearCookie(w http.ResponseWriter) {
+	m.ClearCookieForRequest(w, nil)
+}
+
+func (m *Manager) ClearCookieForRequest(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     cookieName,
 		Value:    "",
 		Path:     "/",
 		MaxAge:   -1,
 		HttpOnly: true,
+		Secure:   isHTTPSRequest(r),
+		SameSite: http.SameSiteStrictMode,
 	})
 }
 

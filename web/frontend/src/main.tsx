@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { AppShell } from "@/components/layout/AppShell";
 import { LoginView } from "@/components/auth/LoginView";
 import { useAuth } from "@/hooks/useAuth";
+import { registerServiceWorker } from "@/lib/pwa";
 import "./index.css";
 
 function App() {
@@ -36,3 +37,7 @@ createRoot(rootElement).render(
     <App />
   </StrictMode>,
 );
+
+if (import.meta.env.PROD) {
+  void registerServiceWorker();
+}

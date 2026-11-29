@@ -182,11 +182,27 @@ Todas as rotas abaixo, exceto `/api/login`, exigem sessão autenticada:
 | GET | `/camera/live.m3u8` | playlist HLS ao vivo |
 | GET | `/camera/{segment}` | segmento HLS ao vivo |
 
-## Acesso remoto
+## Acesso remoto e PWA no celular
 
 Por padrão, o servidor deve ser usado na rede local. Para acesso externo,
 prefira Tailscale ou WireGuard. Não exponha diretamente a porta HTTP no
 roteador sem uma camada adicional de segurança.
+
+A interface suporta instalação como **PWA (Progressive Web App)** em tela cheia
+(`standalone`), pausando automaticamente o stream ao vivo quando o aplicativo
+vai para segundo plano.
+
+No Android/Chrome, a instalação completa como PWA exige **HTTPS**. Com Tailscale,
+você pode habilitar HTTPS privado na sua Tailnet sem expor o serviço à Internet:
+
+```bash
+sudo tailscale serve --bg 8080
+```
+
+Depois, abra `https://<nome-do-notebook>.<sua-tailnet>.ts.net` no celular:
+
+- **Android (Chrome):** menu `⋮` → **Instalar app** (ou **Adicionar à tela inicial**).
+- **iOS (Safari):** botão **Compartilhar** → **Adicionar à Tela de Início**.
 
 ## Melhorias futuras do backend
 

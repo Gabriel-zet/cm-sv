@@ -319,3 +319,35 @@ func TestHandleListVideosValidatesDateParameter(t *testing.T) {
 		t.Fatalf("GET /api/videos?date=invalid-date: expected 400, got %d (body=%q)", rr.Code, rr.Body.String())
 	}
 }
+
+func TestPWAManifestAndServiceWorkerHeaders(t *testing.T) {
+	srv, _, _ := newTestLiveServer(t)
+	if err := os.WriteFile(filepath.Join(srv.frontend, "manifest.webmanifest"), []byte(`{"name":"DVR"}`), 0644); err != nil {
+		t.Fatalf("WriteFile manifest failed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(srv.frontend, "sw.js"), []byte(`self.addEventListener("install", () => {});`), 0644); err != nil {
+		t.Fatalf("WriteFile sw.js failed: %v", err)
+	}
+
+	handler := srv.Routes()
+
+	reqManifest := httptest.NewRequest(http.MethodGet, "/manifest.webmanifest", nil)
+	rrManifest := httptest.NewRecorder()
+	handler.ServeHTTP(rrManifest, reqManifest)
+	if rrManifest.Code != http.StatusOK {
+		t.Fatalf("GET /manifest.webmanifest: expected 200, got %d", rrManifest.Code)
+	}
+	if ct := rrManifest.Header().Get("Content-Type"); !strings.Contains(ct, "application/manifest+json") {
+		t.Errorf("GET /manifest.webmanifest: expected application/manifest+json, got %q", ct)
+	}
+
+	reqSW := httptest.NewRequest(http.MethodGet, "/sw.js", nil)
+	rrSW := httptest.NewRecorder()
+	handler.ServeHTTP(rrSW, reqSW)
+	if rrSW.Code != http.StatusOK {
+		t.Fatalf("GET /sw.js: expected 200, got %d", rrSW.Code)
+	}
+	if cc := rrSW.Header().Get("Cache-Control"); !strings.Contains(cc, "no-cache") {
+		t.Errorf("GET /sw.js: expected Cache-Control no-cache, got %q", cc)
+	}
+}

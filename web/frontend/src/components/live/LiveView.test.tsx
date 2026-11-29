@@ -161,4 +161,24 @@ describe("LiveView", () => {
     expect(image.getAttribute("src")).toBe(initialSrc);
     expect(screen.getByText(/câmera inferior 16:9/)).toBeInTheDocument();
   });
+
+  it("pauses the live stream when the page is hidden in background and resumes when visible", () => {
+    let visibility: DocumentVisibilityState = "visible";
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => visibility,
+    });
+
+    render(<LiveView active />);
+    const image = screen.getByTestId("live-player");
+    expect(image.getAttribute("src")).toMatch(/^\/camera\/live\.mjpg\?t=\d+$/);
+
+    visibility = "hidden";
+    fireEvent(document, new Event("visibilitychange"));
+    expect(image).not.toHaveAttribute("src");
+
+    visibility = "visible";
+    fireEvent(document, new Event("visibilitychange"));
+    expect(image.getAttribute("src")).toMatch(/^\/camera\/live\.mjpg\?t=\d+$/);
+  });
 });
