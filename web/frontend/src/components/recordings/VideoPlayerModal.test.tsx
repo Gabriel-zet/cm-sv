@@ -157,4 +157,27 @@ describe("VideoPlayerModal", () => {
 
     expect(reducedMotionBlock).toContain("transition: none !important;");
   });
+
+  it("switches between full, top, and bottom camera lenses without restarting playback", () => {
+    const { player } = renderModal();
+    const stage = screen.getByTestId("video-modal-stage");
+    const initialSrc = player.getAttribute("src");
+
+    expect(stage).toHaveAttribute("data-lens", "full");
+    expect(screen.getByRole("tab", { name: "Completa" })).toHaveAttribute("aria-selected", "true");
+
+    fireEvent.click(screen.getByRole("tab", { name: "Superior" }));
+    expect(stage).toHaveAttribute("data-lens", "top");
+    expect(stage).toHaveClass("video-modal-stage--top");
+    expect(player).toHaveClass("lens-media--top");
+    expect(player.getAttribute("src")).toBe(initialSrc);
+    expect(player.pause).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("tab", { name: "Inferior" }));
+    expect(stage).toHaveAttribute("data-lens", "bottom");
+    expect(stage).toHaveClass("video-modal-stage--bottom");
+    expect(player).toHaveClass("lens-media--bottom");
+    expect(player.getAttribute("src")).toBe(initialSrc);
+    expect(player.pause).not.toHaveBeenCalled();
+  });
 });

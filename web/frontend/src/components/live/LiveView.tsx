@@ -1,5 +1,6 @@
 import Hls from "hls.js";
 import { useEffect, useRef, useState } from "react";
+import { LensSelector, type LensView } from "@/components/shared/LensSelector";
 import { getLiveHlsUrl, getLiveMjpegUrl } from "@/lib/api";
 
 type LiveViewProps = {
@@ -9,11 +10,18 @@ type LiveViewProps = {
 type LiveMode = "mjpeg" | "hls";
 type StreamError = "connection" | "hls-unsupported" | null;
 
+const LENS_CAPTION: Record<LensView, string> = {
+  full: "quadro vertical 8:9",
+  top: "câmera superior 16:9",
+  bottom: "câmera inferior 16:9",
+};
+
 export function LiveView({ active }: LiveViewProps) {
   const imageRef = useRef<HTMLImageElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const hlsRef = useRef<Hls | null>(null);
   const [mode, setMode] = useState<LiveMode>("mjpeg");
+  const [lens, setLens] = useState<LensView>("full");
   const [streamError, setStreamError] = useState<StreamError>(null);
 
   const releaseMedia = () => {
@@ -105,30 +113,37 @@ export function LiveView({ active }: LiveViewProps) {
 
   return (
     <div className="live-view">
-      <div className="live-controls" role="tablist" aria-label="Modo da transmissão">
-        <button
-          aria-selected={mode === "mjpeg"}
-          className="live-mode-button"
-          onClick={() => setMode("mjpeg")}
-          role="tab"
-          type="button"
-        >
-          MJPEG
-        </button>
-        <button
-          aria-selected={mode === "hls"}
-          className="live-mode-button"
-          onClick={() => setMode("hls")}
-          role="tab"
-          type="button"
-        >
-          HLS
-        </button>
+      <div className="live-toolbar">
+        <div className="live-controls" role="tablist" aria-label="Modo da transmissão">
+          <button
+            aria-selected={mode === "mjpeg"}
+            className="live-mode-button"
+            onClick={() => setMode("mjpeg")}
+            role="tab"
+            type="button"
+          >
+            MJPEG
+          </button>
+          <button
+            aria-selected={mode === "hls"}
+            className="live-mode-button"
+            onClick={() => setMode("hls")}
+            role="tab"
+            type="button"
+          >
+            HLS
+          </button>
+        </div>
+        <LensSelector onChange={setLens} value={lens} />
       </div>
-      <div className="live-viewport" data-testid="live-viewport">
+      <div
+        className={`live-viewport live-viewport--lens-${lens}`}
+        data-lens={lens}
+        data-testid="live-viewport"
+      >
         <img
           alt="Transmissão ao vivo"
-          className="live-image"
+          className={`live-image lens-media--${lens}`}
           data-testid="live-player"
           hidden={!active || mode !== "mjpeg" || streamError !== null}
           onError={() => {
@@ -141,7 +156,7 @@ export function LiveView({ active }: LiveViewProps) {
         />
         <video
           autoPlay
-          className="live-video"
+          className={`live-video lens-media--${lens}`}
           controls
           data-testid="live-video"
           hidden={!active || mode !== "hls" || streamError !== null}
@@ -166,7 +181,7 @@ export function LiveView({ active }: LiveViewProps) {
         )}
       </div>
       <p className="live-caption">
-        Transmissão {mode === "mjpeg" ? "MJPEG" : "HLS"} · quadro vertical 8:9
+        Transmissão {mode === "mjpeg" ? "MJPEG" : "HLS"} · {LENS_CAPTION[lens]}
       </p>
     </div>
   );

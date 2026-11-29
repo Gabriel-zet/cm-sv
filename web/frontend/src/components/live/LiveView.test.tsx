@@ -123,4 +123,28 @@ describe("LiveView", () => {
     expect(pause).toHaveBeenCalled();
     expect(load).toHaveBeenCalled();
   });
+
+  it("switches between full, top, and bottom camera lenses without restarting the stream", () => {
+    render(<LiveView active />);
+    const viewport = screen.getByTestId("live-viewport");
+    const image = screen.getByTestId("live-player");
+    const initialSrc = image.getAttribute("src");
+
+    expect(viewport).toHaveAttribute("data-lens", "full");
+    expect(screen.getByRole("tab", { name: "Completa" })).toHaveAttribute("aria-selected", "true");
+
+    fireEvent.click(screen.getByRole("tab", { name: "Superior" }));
+    expect(viewport).toHaveAttribute("data-lens", "top");
+    expect(viewport).toHaveClass("live-viewport--lens-top");
+    expect(image).toHaveClass("lens-media--top");
+    expect(image.getAttribute("src")).toBe(initialSrc);
+    expect(screen.getByText(/câmera superior 16:9/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("tab", { name: "Inferior" }));
+    expect(viewport).toHaveAttribute("data-lens", "bottom");
+    expect(viewport).toHaveClass("live-viewport--lens-bottom");
+    expect(image).toHaveClass("lens-media--bottom");
+    expect(image.getAttribute("src")).toBe(initialSrc);
+    expect(screen.getByText(/câmera inferior 16:9/)).toBeInTheDocument();
+  });
 });
