@@ -1,142 +1,212 @@
-# Camera Server — DVR/NVR residencial em Go
+# Camera Server — Refatorado
 
-Sistema de gravação contínua para câmera IP RTSP (testado com câmeras ICSee),
-rodando 24/7 em notebook antigo com Debian headless.
+DVR/NVR residencial para câmera IP RTSP, executado continuamente em um
+notebook Debian. O projeto foi refatorado com uma interface React responsiva,
+mantendo o backend Go e o pipeline de gravação existentes.
 
-## Como funciona
+## Estado do projeto
 
-- `internal/recorder`: controla o processo do FFmpeg, grava em segmentos de
-  10 minutos (`stream copy` no vídeo, sem reencodar; áudio convertido para AAC),
-  detecta quedas e reinicia automaticamente com backoff exponencial.
-- `internal/storage`: indexa os arquivos gravados no SQLite e aplica a
-  política de limpeza (quando o disco passa de `max_usage`%, apaga os vídeos
-  mais antigos até voltar para `target_low`%).
-- `internal/database`: metadados dos vídeos em SQLite (`github.com/mattn/go-sqlite3`, cgo).
-- `internal/api`: API REST + servidor de arquivos estáticos do frontend.
-- `internal/auth`: login com sessão via cookie; senha com hash PBKDF2-HMAC-SHA256
-  (implementado só com a stdlib, sem dependências externas de criptografia).
-- `internal/monitor`: checagem simples de conectividade TCP com a câmera.
-- `web/frontend`: interface web responsiva em React/TypeScript, compilada pelo
-  Vite para `web/frontend/dist`, com dashboard, lista de gravações, player e
-  visualização ao vivo via HLS.
+### Frontend refatorado
 
-## Requisitos no servidor (o notebook)
+O frontend fica em `web/frontend` e usa:
+
+- React + TypeScript;
+- Vite;
+- Tailwind/shadcn Base UI;
+- tema escuro responsivo;
+- animações discretas com suporte a `prefers-reduced-motion`.
+
+Funcionalidades disponíveis:
+
+- login e logout com sessão por cookie;
+- dashboard com câmera, gravação, disco, memória e CPU;
+- Wake-on-LAN;
+- visualização ao vivo;
+- lista, reprodução, download e exclusão de gravações;
+- player responsivo;
+- retorno automático ao login quando a sessão expira.
+
+### Visualização ao vivo
+
+O stream bruto atual tem resolução vertical `2304×2592`. Por isso, o frontend
+usa um viewport responsivo em proporção aproximada `8:9`, evitando forçar a
+imagem em `16:9` e cortar conteúdo em telas pequenas.
+
+Há dois modos disponíveis:
+
+- **MJPEG:** padrão, compatível com a maioria dos navegadores;
+- **HLS:** usa reprodução nativa quando suportada pelo navegador.
+
+O backend mantém os dois endpoints. O MJPEG é preferido em navegadores sem
+suporte nativo a HLS.
+
+## Backend atual
+
+O backend continua implementado em Go:
+
+- `internal/recorder`: supervisiona o FFmpeg e grava segmentos de 10 minutos;
+- `internal/storage`: indexa gravações no SQLite e remove vídeos antigos conforme
+  os limites de uso do disco;
+- `internal/database`: persiste os metadados das gravações;
+- `internal/api`: API REST e servidor dos assets compilados do frontend;
+- `internal/auth`: autenticação por cookie e senha com
+  PBKDF2-HMAC-SHA256;
+- `internal/monitor`: verifica a conectividade TCP da câmera.
+
+O backend serve `web/frontend/dist` diretamente. Node.js e npm são necessários
+somente durante o build; não são necessários em runtime.
+
+## Requisitos de build
+
+No Debian/Ubuntu:
 
 ```bash
-sudo apt-get install -y ffmpeg gcc golang-go   # golang-go só é necessário para compilar
+sudo apt-get install -y ffmpeg gcc golang-go nodejs npm
 ```
 
-O binário final não precisa do Go instalado, apenas do `ffmpeg` e das libs
-padrão do sistema (o driver SQLite usa cgo, então é preciso ter `libc`/`gcc`
-disponíveis na hora de compilar, mas não em tempo de execução).
-
-Node.js e npm são necessários somente para compilar o frontend React. O
-servidor Go em produção não precisa do Node.js: ele serve os arquivos já
-gerados em `web/frontend/dist`.
+O pacote `gcc`/`libc` é necessário para compilar o driver SQLite com cgo. O
+binário final não exige Go, Node.js ou npm instalados no servidor de execução;
+apenas FFmpeg e as bibliotecas padrão do sistema.
 
 ## Build
 
-Compile o frontend antes de compilar e executar o servidor Go:
+A partir da raiz do repositório:
 
 ```bash
-cd camera-server
-cd web/frontend && npm ci && npm run build
-cd ../..
-```
+(cd web/frontend && npm ci && npm run build)
 
-O comando gera `web/frontend/dist`, que deve existir ao iniciar o servidor.
-Depois compile o backend:
-
-```bash
-export GOPROXY=direct GOSUMDB=off   # necessário só se o proxy padrão do Go não for acessível
-go mod tidy
+export GOPROXY=direct GOSUMDB=off  # somente se o proxy Go não estiver acessível
 CGO_ENABLED=1 go build -o camera-server ./cmd/server
 go build -o hashgen ./cmd/hashgen
 ```
 
-## Configuração
+O primeiro comando gera `web/frontend/dist`. Essa pasta precisa existir antes
+de iniciar o servidor Go e não é versionada no Git.
 
-1. Gere o hash da senha de login:
-   ```bash
-   ./hashgen "sua-senha-aqui"
-   # pbkdf2$100000$<salt>$<hash>
-   ```
-2. Copie `configs/config.json` e preencha:
-   - `camera.rtsp`: sua URL RTSP real (`rtsp://usuario:senha@IP:554`)
-   - `storage.path`: onde gravar (ex: `/srv/camera`, idealmente no SSD)
-   - `auth.username` / `auth.password_hash`: saída do passo 1
+Verificações do frontend:
 
-## Rodando manualmente
+```bash
+cd web/frontend
+npm test
+npm run typecheck
+npm run build
+```
+
+## Configuração segura
+
+Crie a configuração local a partir do exemplo:
+
+```bash
+cp configs/config.example.json configs/config.json
+```
+
+Gere um hash para a senha:
+
+```bash
+./hashgen "sua-senha-aqui"
+# pbkdf2$100000$<salt>$<hash>
+```
+
+Preencha `configs/config.json`:
+
+- `camera.name`: nome exibido para a câmera;
+- `camera.rtsp`: URL RTSP real;
+- `storage.path`: diretório de gravações, normalmente `/srv/camera`;
+- `storage.max_usage`: percentual que inicia a limpeza;
+- `storage.target_low`: percentual até onde a limpeza reduz o uso;
+- `storage.segment_minutes`: duração dos segmentos;
+- `server.port`: porta HTTP;
+- `wake_mac`: MAC usado pelo Wake-on-LAN;
+- `auth.username` e `auth.password_hash`: credenciais da aplicação.
+
+**Nunca versione `configs/config.json`.** Ele pode conter endereço da câmera,
+usuário, senha RTSP e hash de autenticação. O arquivo está no `.gitignore`.
+
+## Execução manual
 
 ```bash
 ./camera-server -config configs/config.json
 ```
 
-A interface fica em `http://IP_DO_NOTEBOOK:8080` dentro da rede local.
+A interface ficará disponível em:
 
-## Rodando como serviço (systemd)
+```text
+http://IP_DO_SERVIDOR:8080
+```
 
-Gere o frontend com `(cd web/frontend && npm ci && npm run build)` antes de
-copiar os arquivos de implantação. O conteúdo de `web/frontend/dist` não é
-versionado no Git e precisa ser incluído no pacote de deploying.
+## Deploy com systemd
+
+O exemplo abaixo pressupõe execução a partir da raiz do repositório e uso de
+`/srv/camera` como armazenamento:
 
 ```bash
 sudo useradd -r -s /usr/sbin/nologin camera
-sudo mkdir -p /opt/camera-server /srv/camera /opt/camera-server/web/frontend/dist
-sudo cp -r camera-server configs /opt/camera-server/
-sudo cp -r web/frontend/dist/. /opt/camera-server/web/frontend/dist/
+sudo install -d -o camera -g camera \
+  /opt/camera-server \
+  /opt/camera-server/configs \
+  /opt/camera-server/web/frontend/dist \
+  /srv/camera
+
+sudo install -o camera -g camera -m 0755 camera-server \
+  /opt/camera-server/camera-server
+sudo install -o camera -g camera -m 0640 configs/config.json \
+  /opt/camera-server/configs/config.json
+sudo cp -a web/frontend/dist/. /opt/camera-server/web/frontend/dist/
 sudo chown -R camera:camera /opt/camera-server /srv/camera
 
 sudo cp deploy/camera-server.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now camera-server
 sudo systemctl status camera-server
-journalctl -u camera-server -f
+sudo journalctl -u camera-server -f
 ```
 
-> Ajuste `ReadWritePaths` no `.service` se o `storage.path` do seu
-> `config.json` for diferente de `/srv/camera`.
+Se `storage.path` for diferente de `/srv/camera`, ajuste `ReadWritePaths` no
+arquivo `deploy/camera-server.service`.
 
-## Endpoints da API
+## API e streams
 
-Todos exceto `/api/login` exigem cookie de sessão (login prévio).
+Todas as rotas abaixo, exceto `/api/login`, exigem sessão autenticada:
 
 | Método | Rota | Descrição |
 |---|---|---|
-| POST | `/api/login` | `{"username","password"}` → seta cookie de sessão |
+| POST | `/api/login` | autentica e define o cookie de sessão |
 | POST | `/api/logout` | encerra a sessão |
-| GET | `/api/status` | status da câmera, gravação, disco, última gravação |
-| GET | `/api/videos` | lista gravações (`?limit=&offset=`) |
+| GET | `/api/status` | status da câmera, gravação, sistema e disco |
+| POST | `/api/wake` | envia Wake-on-LAN |
+| GET | `/api/videos?date=YYYY-MM-DD` | lista gravações de uma data |
 | GET | `/api/videos/{id}` | detalhes de uma gravação |
-| DELETE | `/api/videos/{id}` | exclui gravação manualmente |
-| GET | `/stream/{filename}` | reproduz/baixa o arquivo MP4 |
-| GET | `/camera/live.m3u8` | playlist HLS ao vivo (inicia ffmpeg sob demanda) |
+| DELETE | `/api/videos/{id}` | exclui uma gravação |
+| GET | `/stream/{filename}` | reproduz ou baixa um MP4 |
+| GET | `/camera/live.mjpg` | stream ao vivo MJPEG |
+| GET | `/camera/live.m3u8` | playlist HLS ao vivo |
+| GET | `/camera/{segment}` | segmento HLS ao vivo |
 
 ## Acesso remoto
 
-O app só expõe a interface na rede local por padrão (sem TLS/expor a internet).
-Para acesso fora de casa, recomenda-se **Tailscale** ou uma **VPN WireGuard**
-apontando para a porta configurada (`server.port`), em vez de abrir a porta
-no roteador.
+Por padrão, o servidor deve ser usado na rede local. Para acesso externo,
+prefira Tailscale ou WireGuard. Não exponha diretamente a porta HTTP no
+roteador sem uma camada adicional de segurança.
 
-## Extensões futuras (arquitetura já preparada para isso)
+## Melhorias futuras do backend
 
-- múltiplas câmeras: hoje `config.camera` é um único objeto; para várias
-  câmeras, troque por uma lista e instancie um `recorder.Recorder` +
-  `recorder.LiveHLS` por câmera, com subpastas próprias em `storage.path`.
-- detecção de movimento / reconhecimento de pessoas: pode entrar como um
-  novo pacote `internal/vision` consumindo frames do stream RTSP (ex. via
-  `ffmpeg -f image2pipe` periodicamente) sem tocar no pipeline de gravação.
-- notificações no celular: um pacote `internal/notify` disparado pelo
-  `vision` ou por eventos de `recorder` (câmera offline, disco cheio etc.).
+O backend atual permanece funcional e será analisado separadamente antes de
+qualquer refatoração. Possíveis linhas de evolução:
 
-## Limitações conhecidas / pontos de atenção
+- supervisão mais explícita de processos FFmpeg;
+- redução de processos duplicados para clientes live simultâneos;
+- métricas e health checks;
+- melhorias de concorrência e indexação SQLite;
+- rotação e proteção de logs;
+- validação mais forte da configuração;
+- testes de integração Linux;
+- suporte futuro a múltiplas câmeras.
 
-- O driver SQLite usado (`mattn/go-sqlite3`) depende de cgo — funciona bem
-  no Debian normal, mas exige `gcc` disponível durante a compilação.
-- A verificação de câmera online é só um `TCP dial` na porta RTSP; não abre
-  um segundo stream para não competir com a gravação (a maioria das câmeras
-  ICSee tem limite baixo de conexões simultâneas).
-- O HLS ao vivo reencoda apenas o áudio (vídeo é `copy`), mas ainda assim
-  consome CPU no notebook enquanto houver alguém assistindo — por isso ele
-  se desliga sozinho após 30s sem acesso.
+## Limitações conhecidas
+
+- SQLite usa `github.com/mattn/go-sqlite3` e exige cgo durante a compilação;
+- a verificação de câmera online testa apenas a porta TCP RTSP;
+- HLS pode consumir mais CPU enquanto está sendo assistido;
+- a separação/dewarping de duas visões da câmera ainda não é feita pelo
+  frontend;
+- gravações e live dependem da disponibilidade real da câmera e do FFmpeg.
