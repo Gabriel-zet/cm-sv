@@ -22,11 +22,20 @@ type Status struct {
 	LastError    string    `json:"last_error,omitempty"`
 }
 
+const (
+	defaultInitialBackoff = 2 * time.Second
+	defaultMaxBackoff     = 60 * time.Second
+	defaultStableDuration = 60 * time.Second
+)
+
 type Recorder struct {
-	rtspURL    string
-	outputDir  string
-	segmentMin int
-	logPath    string
+	rtspURL        string
+	outputDir      string
+	segmentMin     int
+	logPath        string
+	initialBackoff time.Duration
+	maxBackoff     time.Duration
+	stableDuration time.Duration
 
 	mu           sync.Mutex
 	cmd          *exec.Cmd
@@ -42,10 +51,13 @@ type Recorder struct {
 
 func New(rtspURL, outputDir string, segmentMin int, logPath string) *Recorder {
 	return &Recorder{
-		rtspURL:    rtspURL,
-		outputDir:  outputDir,
-		segmentMin: segmentMin,
-		logPath:    logPath,
+		rtspURL:        rtspURL,
+		outputDir:      outputDir,
+		segmentMin:     segmentMin,
+		logPath:        logPath,
+		initialBackoff: defaultInitialBackoff,
+		maxBackoff:     defaultMaxBackoff,
+		stableDuration: defaultStableDuration,
 	}
 }
 
@@ -97,8 +109,20 @@ func (r *Recorder) superviseLoop(ctx context.Context, done chan struct{}) {
 		close(done)
 	}()
 
-	backoff := 2 * time.Second
-	const maxBackoff = 60 * time.Second
+	initialBackoff := r.initialBackoff
+	if initialBackoff <= 0 {
+		initialBackoff = defaultInitialBackoff
+	}
+	maxBackoff := r.maxBackoff
+	if maxBackoff <= 0 {
+		maxBackoff = defaultMaxBackoff
+	}
+	stableDuration := r.stableDuration
+	if stableDuration <= 0 {
+		stableDuration = defaultStableDuration
+	}
+
+	backoff := initialBackoff
 
 	for {
 		select {
@@ -107,13 +131,20 @@ func (r *Recorder) superviseLoop(ctx context.Context, done chan struct{}) {
 		default:
 		}
 
+		runStart := time.Now()
 		err := r.runFFmpeg(ctx)
+		runDuration := time.Since(runStart)
+
 		if ctx.Err() != nil {
 			r.mu.Lock()
 			r.running = false
 			r.cmd = nil
 			r.mu.Unlock()
 			return
+		}
+
+		if runDuration >= stableDuration {
+			backoff = initialBackoff
 		}
 
 		if err != nil {

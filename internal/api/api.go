@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"log"
 	"net/http"
@@ -9,8 +10,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
-	
+
 	"camera-server/internal/auth"
 	"camera-server/internal/config"
 	"camera-server/internal/database"
@@ -18,6 +20,8 @@ import (
 	"camera-server/internal/recorder"
 	"camera-server/internal/storage"
 )
+
+const defaultMaxMJPEGClients = 2
 
 type Server struct {
 	cfg      *config.Config
@@ -27,10 +31,20 @@ type Server struct {
 	live     *recorder.LiveHLS
 	authMgr  *auth.Manager
 	frontend string
+	mjpegSem chan struct{}
 }
 
 func NewServer(cfg *config.Config, db *database.DB, st *storage.Manager, rec *recorder.Recorder, live *recorder.LiveHLS, authMgr *auth.Manager, frontendDir string) *Server {
-	return &Server{cfg: cfg, db: db, storage: st, recorder: rec, live: live, authMgr: authMgr, frontend: frontendDir}
+	return &Server{
+		cfg:      cfg,
+		db:       db,
+		storage:  st,
+		recorder: rec,
+		live:     live,
+		authMgr:  authMgr,
+		frontend: frontendDir,
+		mjpegSem: make(chan struct{}, defaultMaxMJPEGClients),
+	}
 }
 
 func (s *Server) Routes() http.Handler {
@@ -323,8 +337,22 @@ qualquer navegador exibe direto numa tag <img>. Sem áudio.
 Um processo ffmpeg é criado por conexão e encerrado quando o cliente sai.
 */
 func (s *Server) handleLiveMJPEG(w http.ResponseWriter, r *http.Request) {
+	if s.mjpegSem != nil {
+		select {
+		case s.mjpegSem <- struct{}{}:
+			defer func() { <-s.mjpegSem }()
+		default:
+			http.Error(w, "limite de transmissões ao vivo atingido, tente novamente em instantes", http.StatusServiceUnavailable)
+			return
+		}
+	}
+
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+
 	args := []string{
 		"-rtsp_transport", "tcp",
+		"-timeout", "10000000",
 		"-fflags", "+genpts",
 		"-i", s.cfg.Camera.RTSP,
 		"-vf", "scale=-2:480,fps=8",
@@ -333,22 +361,49 @@ func (s *Server) handleLiveMJPEG(w http.ResponseWriter, r *http.Request) {
 		"-boundary_tag", "ffmpeg",
 		"pipe:1",
 	}
-	cmd := exec.CommandContext(r.Context(), "ffmpeg", args...)
+	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+	}
+	cmd.WaitDelay = 2 * time.Second
+
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		http.Error(w, "erro ao preparar stream MJPEG: "+err.Error(), http.StatusInternalServerError)
+		http.Error(w, "erro ao preparar stream MJPEG", http.StatusInternalServerError)
 		return
 	}
-
-	w.Header().Set("Content-Type", "multipart/x-mixed-replace; boundary=ffmpeg")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.WriteHeader(http.StatusOK)
 
 	if err := cmd.Start(); err != nil {
 		log.Printf("[live-mjpeg] erro ao iniciar ffmpeg: %v", err)
+		http.Error(w, "erro ao iniciar stream MJPEG", http.StatusInternalServerError)
 		return
 	}
-	log.Printf("[live-mjpeg] ffmpeg iniciado (pid=%d) para %s", cmd.Process.Pid, r.RemoteAddr)
+
+	pid := cmd.Process.Pid
+	log.Printf("[live-mjpeg] ffmpeg iniciado (pid=%d) para %s", pid, r.RemoteAddr)
+
+	killTimerStop := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			timer := time.NewTimer(2 * time.Second)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+				_ = syscall.Kill(-pid, syscall.SIGKILL)
+			case <-killTimerStop:
+			}
+		case <-killTimerStop:
+		}
+	}()
+
+	w.Header().Set("Content-Type", "multipart/x-mixed-replace; boundary=ffmpeg")
+	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+	w.WriteHeader(http.StatusOK)
 
 	flusher, canFlush := w.(http.Flusher)
 	buf := make([]byte, 32*1024)
@@ -356,6 +411,7 @@ func (s *Server) handleLiveMJPEG(w http.ResponseWriter, r *http.Request) {
 		n, readErr := stdout.Read(buf)
 		if n > 0 {
 			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
+				cancel()
 				break // cliente desconectou
 			}
 			if canFlush {
@@ -367,6 +423,8 @@ func (s *Server) handleLiveMJPEG(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	cmd.Wait()
+	cancel()
+	_ = cmd.Wait()
+	close(killTimerStop)
 	log.Printf("[live-mjpeg] conexão encerrada (%s)", r.RemoteAddr)
 }
