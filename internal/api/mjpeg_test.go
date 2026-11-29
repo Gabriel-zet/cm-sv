@@ -283,3 +283,142 @@ done
 		t.Fatalf("expected fake ffmpeg process (pid=%d) to be killed and reaped after Write error, but it is still alive", pids[0])
 	}
 }
+
+func TestHandleLiveMJPEGStopsActiveHLS(t *testing.T) {
+	pidDir := t.TempDir()
+	hlsPIDFile := filepath.Join(pidDir, "hls.pid")
+	mjpegPIDFile := filepath.Join(pidDir, "mjpeg.pid")
+	cleanupAPIPIDFile(t, hlsPIDFile)
+	cleanupAPIPIDFile(t, mjpegPIDFile)
+
+	script := fmt.Sprintf(`#!/bin/sh
+case "$*" in
+  *mpjpeg*)
+    echo $$ >> %q
+    while true; do
+      printf -- "--ffmpeg\r\nContent-Type: image/jpeg\r\n\r\nFAKEJPEG\r\n"
+      sleep 0.05
+    done
+    ;;
+  *)
+    echo $$ >> %q
+    sleep 30
+    ;;
+esac
+`, mjpegPIDFile, hlsPIDFile)
+	setupFakeFFmpegForAPI(t, script)
+
+	srv, cookie, _ := newTestLiveServer(t)
+	ts := httptest.NewServer(srv.Routes())
+	t.Cleanup(ts.Close)
+
+	if err := srv.live.Touch(); err != nil {
+		t.Fatalf("Touch() failed: %v", err)
+	}
+	hlsPIDs := waitForPIDCount(t, hlsPIDFile, 1, 2*time.Second)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/camera/live.mjpg", nil)
+	if err != nil {
+		t.Fatalf("NewRequest failed: %v", err)
+	}
+	req.AddCookie(cookie)
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("Do failed: %v", err)
+	}
+	t.Cleanup(func() {
+		cancel()
+		resp.Body.Close()
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK for MJPEG, got %d", resp.StatusCode)
+	}
+	readStreamChunk(t, resp.Body)
+
+	if srv.live.IsRunning() {
+		t.Fatalf("expected HLS to be stopped when MJPEG starts")
+	}
+	if err := syscall.Kill(hlsPIDs[0], 0); err == nil {
+		t.Fatalf("expected HLS ffmpeg (pid=%d) to be terminated before MJPEG", hlsPIDs[0])
+	}
+}
+
+func TestHandleLivePlaylistStopsActiveMJPEG(t *testing.T) {
+	pidDir := t.TempDir()
+	mjpegPIDFile := filepath.Join(pidDir, "mjpeg.pid")
+	hlsPIDFile := filepath.Join(pidDir, "hls.pid")
+	cleanupAPIPIDFile(t, mjpegPIDFile)
+	cleanupAPIPIDFile(t, hlsPIDFile)
+
+	script := fmt.Sprintf(`#!/bin/sh
+case "$*" in
+  *mpjpeg*)
+    echo $$ >> %q
+    while true; do
+      printf -- "--ffmpeg\r\nContent-Type: image/jpeg\r\n\r\nFAKEJPEG\r\n"
+      sleep 0.05
+    done
+    ;;
+  *)
+    echo $$ >> %q
+    for last; do :; done
+    hls_dir=$(dirname "$last")
+    printf 'ftyp' > "$hls_dir/init.mp4"
+    printf 'moof' > "$hls_dir/seg_000.m4s"
+    cat << 'EOF' > "$hls_dir/live.m3u8"
+#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-TARGETDURATION:2
+#EXT-X-MEDIA-SEQUENCE:0
+#EXT-X-MAP:URI="init.mp4"
+#EXTINF:2.000000,
+seg_000.m4s
+EOF
+    sleep 30
+    ;;
+esac
+`, mjpegPIDFile, hlsPIDFile)
+	setupFakeFFmpegForAPI(t, script)
+
+	srv, cookie, _ := newTestLiveServer(t)
+	ts := httptest.NewServer(srv.Routes())
+	t.Cleanup(ts.Close)
+
+	// Start an active MJPEG client first.
+	mjpegCtx, mjpegCancel := context.WithCancel(context.Background())
+	mjpegReq, err := http.NewRequestWithContext(mjpegCtx, http.MethodGet, ts.URL+"/camera/live.mjpg", nil)
+	if err != nil {
+		t.Fatalf("NewRequest MJPEG failed: %v", err)
+	}
+	mjpegReq.AddCookie(cookie)
+	mjpegResp, err := ts.Client().Do(mjpegReq)
+	if err != nil {
+		t.Fatalf("Do MJPEG failed: %v", err)
+	}
+	t.Cleanup(func() {
+		mjpegCancel()
+		mjpegResp.Body.Close()
+	})
+	readStreamChunk(t, mjpegResp.Body)
+	mjpegPIDs := waitForPIDCount(t, mjpegPIDFile, 1, 2*time.Second)
+
+	// Now request HLS playlist while MJPEG is still open: server must stop MJPEG first.
+	hlsReq, err := http.NewRequest(http.MethodGet, ts.URL+"/camera/live.m3u8", nil)
+	if err != nil {
+		t.Fatalf("NewRequest HLS failed: %v", err)
+	}
+	hlsReq.AddCookie(cookie)
+	hlsResp, err := ts.Client().Do(hlsReq)
+	if err != nil {
+		t.Fatalf("Do HLS failed: %v", err)
+	}
+	defer hlsResp.Body.Close()
+	if hlsResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK for HLS after stopping MJPEG, got %d", hlsResp.StatusCode)
+	}
+
+	if err := syscall.Kill(mjpegPIDs[0], 0); err == nil {
+		t.Fatalf("expected MJPEG ffmpeg (pid=%d) to be terminated when HLS started", mjpegPIDs[0])
+	}
+}

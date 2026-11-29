@@ -180,3 +180,42 @@ sleep 30
 		t.Fatalf("RTSP credentials leaked in %s:\n%s", logPath, content)
 	}
 }
+
+func TestLiveHLSFFmpegArgsCompatibility(t *testing.T) {
+	tmpDir := t.TempDir()
+	pidFile := filepath.Join(tmpDir, "ffmpeg.pid")
+	argsFile := filepath.Join(tmpDir, "ffmpeg.args")
+	cleanupPIDFile(t, pidFile)
+
+	script := fmt.Sprintf(`#!/bin/sh
+echo $$ > %q
+printf '%%s\n' "$@" > %q
+sleep 30
+`, pidFile, argsFile)
+	setupFakeFFmpeg(t, script)
+
+	live := NewLiveHLS(testRTSPURL, filepath.Join(tmpDir, "hls"), filepath.Join(tmpDir, "ffmpeg-live.log"))
+	t.Cleanup(live.Stop)
+
+	if err := live.Touch(); err != nil {
+		t.Fatalf("Touch() failed: %v", err)
+	}
+	_ = waitForPIDFile(t, pidFile, 3*time.Second)
+
+	deadline := time.Now().Add(2 * time.Second)
+	var rawArgs string
+	for time.Now().Before(deadline) {
+		if data, err := os.ReadFile(argsFile); err == nil && len(data) > 0 {
+			rawArgs = string(data)
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	live.Stop()
+
+	for _, want := range []string{"yuv420p", "44100", "temp_file", "init.mp4"} {
+		if !strings.Contains(rawArgs, want) {
+			t.Errorf("expected ffmpeg HLS args to include %q, got:\n%s", want, rawArgs)
+		}
+	}
+}

@@ -160,6 +160,31 @@ sleep 30
 	}
 }
 
+func TestHandleLivePlaylistFailsFastWhenFFmpegExits(t *testing.T) {
+	script := `#!/bin/sh
+exit 1
+`
+	setupFakeFFmpegForAPI(t, script)
+
+	srv, cookie, _ := newTestLiveServer(t)
+	handler := srv.Routes()
+
+	req := httptest.NewRequest(http.MethodGet, "/camera/live.m3u8", nil)
+	req.AddCookie(cookie)
+	rr := httptest.NewRecorder()
+
+	start := time.Now()
+	handler.ServeHTTP(rr, req)
+	elapsed := time.Since(start)
+
+	if rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when ffmpeg exits immediately, got %d (body=%q)", rr.Code, rr.Body.String())
+	}
+	if elapsed >= 2*time.Second {
+		t.Fatalf("expected handler to fail fast (<2s) when ffmpeg dies, took %v", elapsed)
+	}
+}
+
 func TestHandleLiveSegmentValidationAndHeaders(t *testing.T) {
 	pidDir := t.TempDir()
 	pidFile := filepath.Join(pidDir, "ffmpeg.pid")

@@ -208,7 +208,10 @@ func (r *Recorder) runFFmpeg(ctx context.Context) error {
 	}
 
 	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Setpgid:   true,
+		Pdeathsig: syscall.SIGTERM,
+	}
 	cmd.Cancel = func() error {
 		if cmd.Process == nil {
 			return nil

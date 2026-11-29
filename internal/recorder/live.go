@@ -65,6 +65,8 @@ func (l *LiveHLS) startLocked() error {
 	args := []string{
 		"-rtsp_transport", "tcp",
 		"-timeout", "10000000",
+		"-analyzeduration", "1000000",
+		"-probesize", "1000000",
 		"-fflags", "+genpts",
 		"-i", l.rtspURL,
 		/* HEVC não é decodificado pela maioria dos navegadores (Chrome/Brave/Edge);
@@ -78,7 +80,9 @@ func (l *LiveHLS) startLocked() error {
 		"-vf", "scale=-2:480", // reduz resolução só no live view, para poupar CPU no notebook
 		"-g", "24",
 		"-c:a", "aac",
-		"-b:a", "32k",
+		"-ar", "44100",
+		"-ac", "1",
+		"-b:a", "64k",
 		"-f", "hls",
 		"-hls_time", "2",
 		"-hls_list_size", "6",
@@ -89,7 +93,10 @@ func (l *LiveHLS) startLocked() error {
 		playlist,
 	}
 	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Setpgid:   true,
+		Pdeathsig: syscall.SIGTERM,
+	}
 	cmd.Cancel = func() error {
 		if cmd.Process == nil {
 			return nil
