@@ -2,9 +2,11 @@ import type Hls from "hls.js";
 import { useEffect, useRef, useState } from "react";
 import { LensSelector, type LensView } from "@/components/shared/LensSelector";
 import { getLiveHlsUrl, getLiveMjpegUrl } from "@/lib/api";
+import type { CameraSummary } from "@/types/api";
 
 type LiveViewProps = {
   active: boolean;
+  cameras?: CameraSummary[];
 };
 
 type LiveMode = "mjpeg" | "hls";
@@ -16,17 +18,39 @@ const LENS_CAPTION: Record<LensView, string> = {
   bottom: "câmera inferior 16:9",
 };
 
-export function LiveView({ active }: LiveViewProps) {
+export function LiveView({ active, cameras }: LiveViewProps) {
   const imageRef = useRef<HTMLImageElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const hlsRef = useRef<Hls | null>(null);
   const [mode, setMode] = useState<LiveMode>("mjpeg");
   const [lens, setLens] = useState<LensView>("full");
+  const [selectedCameraId, setSelectedCameraId] = useState<string>(() => cameras?.[0]?.id ?? "");
   const [streamError, setStreamError] = useState<StreamError>(null);
   const [pageVisible, setPageVisible] = useState(
     () => typeof document === "undefined" || document.visibilityState !== "hidden",
   );
+
+  const hasMultiCameras = Boolean(cameras && cameras.length > 1);
+  const activeCamera = hasMultiCameras
+    ? cameras?.find((cam) => cam.id === selectedCameraId) ?? cameras?.[0]
+    : undefined;
+  const targetCameraId = hasMultiCameras ? activeCamera?.id : undefined;
+  const hlsSupportedForCamera = activeCamera?.mode !== "push_ingest";
+  const effectiveMode: LiveMode = hlsSupportedForCamera ? mode : "mjpeg";
   const streamActive = active && pageVisible;
+
+  useEffect(() => {
+    if (!cameras || cameras.length === 0) return;
+    if (!cameras.some((cam) => cam.id === selectedCameraId)) {
+      setSelectedCameraId(cameras[0]!.id);
+    }
+  }, [cameras, selectedCameraId]);
+
+  useEffect(() => {
+    if (!hlsSupportedForCamera && mode === "hls") {
+      setMode("mjpeg");
+    }
+  }, [hlsSupportedForCamera, mode]);
 
   useEffect(() => {
     const syncVisibility = () => {
@@ -78,9 +102,10 @@ export function LiveView({ active }: LiveViewProps) {
 
     if (!streamActive) return;
 
-    if (mode === "mjpeg" && image) {
-      image.src = getLiveMjpegUrl();
-    } else if (mode === "hls" && video) {
+    if (effectiveMode === "mjpeg" && image) {
+      image.src = getLiveMjpegUrl(Date.now(), targetCameraId);
+    } else if (effectiveMode === "hls" && video) {
+      const hlsUrl = getLiveHlsUrl(targetCameraId);
       void import("hls.js")
         .then(({ default: HlsLib }) => {
           if (cancelled) return;
@@ -111,10 +136,10 @@ export function LiveView({ active }: LiveViewProps) {
               setStreamError("connection");
             });
 
-            hls.loadSource(getLiveHlsUrl());
+            hls.loadSource(hlsUrl);
             hls.attachMedia(video);
           } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
-            video.src = getLiveHlsUrl();
+            video.src = hlsUrl;
             video.load();
           } else {
             setStreamError("hls-unsupported");
@@ -140,14 +165,39 @@ export function LiveView({ active }: LiveViewProps) {
         video.load();
       }
     };
-  }, [streamActive, mode]);
+  }, [streamActive, effectiveMode, targetCameraId]);
 
   return (
     <div className="live-view">
+      {hasMultiCameras && cameras && (
+        <div aria-label="Selecionar câmera" className="camera-selector" role="group">
+          {cameras.map((cam) => {
+            const isSelected = activeCamera?.id === cam.id;
+            return (
+              <button
+                aria-pressed={isSelected}
+                className={`camera-pill${isSelected ? " is-selected" : ""}`}
+                key={cam.id}
+                onClick={() => {
+                  setSelectedCameraId(cam.id);
+                  if (cam.mode === "push_ingest") {
+                    setMode("mjpeg");
+                  }
+                }}
+                type="button"
+              >
+                <span className={`camera-dot${cam.online ? " is-online" : ""}`} aria-hidden="true" />
+                <span>{cam.name}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
       <div className="live-toolbar">
         <div className="live-controls" role="tablist" aria-label="Modo da transmissão">
           <button
-            aria-selected={mode === "mjpeg"}
+            aria-selected={effectiveMode === "mjpeg"}
             className="live-mode-button"
             onClick={() => setMode("mjpeg")}
             role="tab"
@@ -156,10 +206,12 @@ export function LiveView({ active }: LiveViewProps) {
             MJPEG
           </button>
           <button
-            aria-selected={mode === "hls"}
+            aria-selected={effectiveMode === "hls"}
             className="live-mode-button"
+            disabled={!hlsSupportedForCamera}
             onClick={() => setMode("hls")}
             role="tab"
+            title={hlsSupportedForCamera ? undefined : "HLS indisponível para câmeras push"}
             type="button"
           >
             HLS
@@ -173,12 +225,12 @@ export function LiveView({ active }: LiveViewProps) {
         data-testid="live-viewport"
       >
         <img
-          alt="Transmissão ao vivo"
+          alt={activeCamera ? `Transmissão ao vivo (${activeCamera.name})` : "Transmissão ao vivo"}
           className={`live-image lens-media--${lens}`}
           data-testid="live-player"
-          hidden={!streamActive || mode !== "mjpeg" || streamError !== null}
+          hidden={!streamActive || effectiveMode !== "mjpeg" || streamError !== null}
           onError={() => {
-            if (streamActive && mode === "mjpeg") {
+            if (streamActive && effectiveMode === "mjpeg") {
               releaseMedia();
               setStreamError("connection");
             }
@@ -190,10 +242,10 @@ export function LiveView({ active }: LiveViewProps) {
           className={`live-video lens-media--${lens}`}
           controls
           data-testid="live-video"
-          hidden={!streamActive || mode !== "hls" || streamError !== null}
+          hidden={!streamActive || effectiveMode !== "hls" || streamError !== null}
           muted
           onError={() => {
-            if (streamActive && mode === "hls") {
+            if (streamActive && effectiveMode === "hls") {
               releaseMedia();
               setStreamError("connection");
             }
@@ -207,12 +259,13 @@ export function LiveView({ active }: LiveViewProps) {
               ? "HLS não é suportado neste navegador. Selecione MJPEG."
               : streamError === "connection"
                 ? "Não foi possível conectar à transmissão ao vivo."
-              : "A transmissão será iniciada ao abrir esta visualização."}
+                : "A transmissão será iniciada ao abrir esta visualização."}
           </p>
         )}
       </div>
       <p className="live-caption">
-        Transmissão {mode === "mjpeg" ? "MJPEG" : "HLS"} · {LENS_CAPTION[lens]}
+        {activeCamera ? `${activeCamera.name} · ` : ""}
+        Transmissão {effectiveMode === "mjpeg" ? "MJPEG" : "HLS"} · {LENS_CAPTION[lens]}
       </p>
     </div>
   );

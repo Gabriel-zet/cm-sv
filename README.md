@@ -21,8 +21,9 @@ Funcionalidades disponíveis:
 - login e logout com sessão por cookie;
 - dashboard com câmera, gravação, disco, memória e CPU;
 - Wake-on-LAN;
-- visualização ao vivo;
-- lista, reprodução, download e exclusão de gravações;
+- visualização ao vivo multi-câmera (MJPEG e HLS conforme suporte da câmera);
+- lista, filtro por câmera, reprodução, download e exclusão de gravações;
+- aba **Câmeras** para gerenciar ativação, nome, cotas garantidas de disco e limites globais de retenção (persistidos em SQLite);
 - player responsivo com enquadramento dual-lens (`8:9` completo, topo `16:9` e base `16:9`);
 - suporte a instalação como PWA (`standalone`) com pausa automática do stream em segundo plano;
 - retorno automático ao login quando a sessão expira.
@@ -233,13 +234,16 @@ Depois, abra `https://<nome-do-notebook>.<sua-tailnet>.ts.net` no celular:
 - **Android (Chrome):** menu `⋮` → **Instalar app** (ou **Adicionar à tela inicial**).
 - **iOS (Safari):** botão **Compartilhar** → **Adicionar à Tela de Início**.
 
-## Próximos passos planejados
+## Câmeras externas (telefone remoto + Tailscale)
 
-A fundação multi-câmera, o controle de cotas no SQLite, o aceite de câmeras externas (`push_ingest`), a estabilidade de FFmpeg/HLS/MJPEG e o suporte a PWA já foram entregues. Próximas etapas planejadas:
+O projeto inclui guia e script de referência em [deploy/remote-phone/README.md](deploy/remote-phone/README.md) e [deploy/remote-phone/push-agent.sh](deploy/remote-phone/push-agent.sh), cobrindo:
 
-- interface multi-câmera e edição de cotas/parâmetros no painel frontend;
-- guia/script de referência para dispositivo remoto (Termux + FFmpeg + Tailscale);
-- testes de integração Linux ponta a ponta com FFmpeg sintético.
+- ponte nativa `push_ingest` com fila local (*store-and-forward*), heartbeat e live push via Tailscale;
+- uso opcional de apps prontos (Larix Broadcaster / MediaMTX) via `rtsp_pull`.
+
+## Estado e validações
+
+A fundação multi-câmera, o controle de cotas garantidas no SQLite, o aceite de câmeras externas (`push_ingest`), o painel multi-câmera/configurações, os testes de integração Linux com `ffmpeg`/`ffprobe` reais (`internal/api/integration_linux_test.go`), a estabilidade de FFmpeg/HLS/MJPEG e o suporte a PWA estão implementados e cobertos por testes automatizados.
 
 ## Limitações conhecidas
 

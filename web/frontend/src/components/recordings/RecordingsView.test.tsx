@@ -96,4 +96,53 @@ describe("RecordingsView", () => {
     expect(fetchMock.mock.calls[3]?.[0]).toMatch(/^\/api\/videos\?date=\d{4}-\d{2}-\d{2}$/);
     expect(await screen.findByText("Nenhuma gravação encontrada para esta data.")).toBeInTheDocument();
   });
+
+  it("renders a camera filter when multiple cameras exist and appends camera_id to requests", async () => {
+    const fetchMock = vi.fn().mockImplementation(() =>
+      Promise.resolve(new Response("[]", { status: 200 })),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <RecordingsView
+        cameras={[
+          {
+            id: "camera-01",
+            name: "Frente",
+            mode: "rtsp_pull",
+            enabled: true,
+            online: true,
+            quota_pct: 60,
+            segment_minutes: 10,
+            offline_after_seconds: 90,
+            used_bytes: 0,
+            live_streaming: false,
+            live_mjpeg_clients: 0,
+            recording: { running: true },
+          },
+          {
+            id: "cam-push",
+            name: "Portao Push",
+            mode: "push_ingest",
+            enabled: true,
+            online: true,
+            quota_pct: 40,
+            segment_minutes: 5,
+            offline_after_seconds: 90,
+            used_bytes: 0,
+            live_streaming: false,
+            live_mjpeg_clients: 0,
+            recording: { running: false },
+          },
+        ]}
+      />,
+    );
+
+    const select = await screen.findByLabelText("Filtrar por câmera");
+    fireEvent.change(select, { target: { value: "cam-push" } });
+
+    await waitFor(() => {
+      expect(fetchMock.mock.calls.at(-1)?.[0]).toMatch(/^\/api\/videos\?date=\d{4}-\d{2}-\d{2}&camera_id=cam-push$/);
+    });
+  });
 });

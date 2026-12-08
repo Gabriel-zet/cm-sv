@@ -3,7 +3,11 @@ import { CalendarDays, ChevronLeft, ChevronRight, Download, Play, Trash2 } from 
 import { ApiError, deleteVideo, streamUrl } from "@/lib/api";
 import { useRecordings } from "@/hooks/useRecordings";
 import { VideoPlayerModal } from "@/components/recordings/VideoPlayerModal";
-import type { Video } from "@/types/api";
+import type { CameraSummary, Video } from "@/types/api";
+
+type RecordingsViewProps = {
+  cameras?: CameraSummary[];
+};
 
 function dateString(date: Date): string {
   const year = date.getFullYear();
@@ -48,12 +52,16 @@ function errorMessage(error: unknown): string {
     : "Não foi possível concluir a operação.";
 }
 
-export function RecordingsView() {
+export function RecordingsView({ cameras }: RecordingsViewProps) {
   const [selectedDate, setSelectedDate] = useState(() => dateString(new Date()));
+  const [selectedCameraId, setSelectedCameraId] = useState("");
   const [selectedVideo, setSelectedVideo] = useState<Video | null>(null);
   const [deletingId, setDeletingId] = useState<number | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const recordings = useRecordings(selectedDate);
+
+  const hasMultiCameras = Boolean(cameras && cameras.length > 1);
+  const effectiveCameraId = hasMultiCameras && selectedCameraId ? selectedCameraId : undefined;
+  const recordings = useRecordings(selectedDate, effectiveCameraId);
 
   async function handleDelete(video: Video) {
     if (!window.confirm(`Excluir permanentemente a gravação “${video.filename}”?`)) return;
@@ -74,42 +82,62 @@ export function RecordingsView() {
     <div className="recordings-view">
       <div className="recordings-toolbar">
         <p className="dashboard-intro">Consulte e gerencie as gravações salvas.</p>
-        <div aria-label="Navegação por data" className="date-navigation">
-          <button
-            aria-label="Dia anterior"
-            className="icon-button"
-            onClick={() => setSelectedDate((date) => shiftDate(date, -1))}
-            type="button"
-          >
-            <ChevronLeft aria-hidden="true" size={17} />
-          </button>
-          <label className="date-picker-label">
-            <CalendarDays aria-hidden="true" size={16} />
-            <span className="sr-only">Data das gravações</span>
-            <input
-              aria-label="Data das gravações"
-              onChange={(event) => {
-                if (event.currentTarget.value) setSelectedDate(event.currentTarget.value);
-              }}
-              type="date"
-              value={selectedDate}
-            />
-          </label>
-          <button
-            aria-label="Próximo dia"
-            className="icon-button"
-            onClick={() => setSelectedDate((date) => shiftDate(date, 1))}
-            type="button"
-          >
-            <ChevronRight aria-hidden="true" size={17} />
-          </button>
-          <button
-            className="date-today-button"
-            onClick={() => setSelectedDate(dateString(new Date()))}
-            type="button"
-          >
-            Hoje
-          </button>
+        <div className="recordings-filters">
+          {hasMultiCameras && cameras && (
+            <label className="camera-filter-label">
+              <span className="sr-only">Filtrar por câmera</span>
+              <select
+                aria-label="Filtrar por câmera"
+                className="camera-filter-select"
+                onChange={(event) => setSelectedCameraId(event.currentTarget.value)}
+                value={selectedCameraId}
+              >
+                <option value="">Todas as câmeras</option>
+                {cameras.map((cam) => (
+                  <option key={cam.id} value={cam.id}>
+                    {cam.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          <div aria-label="Navegação por data" className="date-navigation">
+            <button
+              aria-label="Dia anterior"
+              className="icon-button"
+              onClick={() => setSelectedDate((date) => shiftDate(date, -1))}
+              type="button"
+            >
+              <ChevronLeft aria-hidden="true" size={17} />
+            </button>
+            <label className="date-picker-label">
+              <CalendarDays aria-hidden="true" size={16} />
+              <span className="sr-only">Data das gravações</span>
+              <input
+                aria-label="Data das gravações"
+                onChange={(event) => {
+                  if (event.currentTarget.value) setSelectedDate(event.currentTarget.value);
+                }}
+                type="date"
+                value={selectedDate}
+              />
+            </label>
+            <button
+              aria-label="Próximo dia"
+              className="icon-button"
+              onClick={() => setSelectedDate((date) => shiftDate(date, 1))}
+              type="button"
+            >
+              <ChevronRight aria-hidden="true" size={17} />
+            </button>
+            <button
+              className="date-today-button"
+              onClick={() => setSelectedDate(dateString(new Date()))}
+              type="button"
+            >
+              Hoje
+            </button>
+          </div>
         </div>
       </div>
 
@@ -131,6 +159,12 @@ export function RecordingsView() {
             <div className="recording-info">
               <p className="recording-name">{video.filename}</p>
               <p className="recording-meta">
+                {video.camera_id && (
+                  <>
+                    <span className="camera-tag">{video.camera_id}</span>
+                    <span aria-hidden="true">·</span>{" "}
+                  </>
+                )}
                 {formatTime(video.created_at)} <span aria-hidden="true">·</span> {formatBytes(video.size_bytes)}
                 <span aria-hidden="true">·</span> {formatDuration(video.duration_seconds)}
               </p>

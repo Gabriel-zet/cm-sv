@@ -1,9 +1,11 @@
 import { useState } from "react";
 import GradientWaves from "@/components/GradientWaves";
+import { CamerasSettingsView } from "@/components/cameras/CamerasSettingsView";
 import { DashboardView } from "@/components/dashboard/DashboardView";
 import { LiveView } from "@/components/live/LiveView";
 import { RecordingsView } from "@/components/recordings/RecordingsView";
 import { Navigation, type AppView } from "@/components/layout/Navigation";
+import { useCameras } from "@/hooks/useCameras";
 
 type AppShellProps = {
   onLogout: () => void;
@@ -13,10 +15,12 @@ const VIEW_LABELS: Record<AppView, string> = {
   dashboard: "Dashboard",
   live: "Ao vivo",
   recordings: "Gravações",
+  cameras: "Câmeras",
 };
 
 export function AppShell({ onLogout }: AppShellProps) {
   const [selectedView, setSelectedView] = useState<AppView>("dashboard");
+  const { cameras, reload: reloadCameras } = useCameras();
 
   return (
     <div className="app-shell">
@@ -63,8 +67,11 @@ export function AppShell({ onLogout }: AppShellProps) {
             <div hidden={selectedView !== "dashboard"}>
               <DashboardView />
             </div>
-            {selectedView === "live" && <LiveView active />}
-            {selectedView === "recordings" && <RecordingsView />}
+            {selectedView === "live" && <LiveView active cameras={cameras} />}
+            {selectedView === "recordings" && <RecordingsView cameras={cameras} />}
+            {selectedView === "cameras" && (
+              <CamerasSettingsView onCamerasUpdated={reloadCameras} />
+            )}
           </section>
         </main>
 

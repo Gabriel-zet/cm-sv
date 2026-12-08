@@ -181,4 +181,53 @@ describe("LiveView", () => {
     fireEvent(document, new Event("visibilitychange"));
     expect(image.getAttribute("src")).toMatch(/^\/camera\/live\.mjpg\?t=\d+$/);
   });
+
+  it("shows camera selector for multi-camera setups, routes push_ingest via /cameras/{id}/live.mjpg, and disables HLS for push_ingest", () => {
+    render(
+      <LiveView
+        active
+        cameras={[
+          {
+            id: "camera-01",
+            name: "Frente",
+            mode: "rtsp_pull",
+            enabled: true,
+            online: true,
+            quota_pct: 60,
+            segment_minutes: 10,
+            offline_after_seconds: 90,
+            used_bytes: 0,
+            live_streaming: false,
+            live_mjpeg_clients: 0,
+            recording: { running: true },
+          },
+          {
+            id: "cam-push",
+            name: "Portao Push",
+            mode: "push_ingest",
+            enabled: true,
+            online: true,
+            quota_pct: 40,
+            segment_minutes: 5,
+            offline_after_seconds: 90,
+            used_bytes: 0,
+            live_streaming: false,
+            live_mjpeg_clients: 0,
+            recording: { running: false },
+          },
+        ]}
+      />,
+    );
+
+    const image = screen.getByTestId("live-player");
+    expect(image.getAttribute("src")).toMatch(/^\/cameras\/camera-01\/live\.mjpg\?t=\d+$/);
+
+    fireEvent.click(screen.getByRole("tab", { name: "HLS" }));
+    expect(screen.getByRole("tab", { name: "HLS" })).toHaveAttribute("aria-selected", "true");
+
+    fireEvent.click(screen.getByRole("button", { name: /portao push/i }));
+    expect(screen.getByRole("tab", { name: "HLS" })).toBeDisabled();
+    expect(screen.getByRole("tab", { name: "MJPEG" })).toHaveAttribute("aria-selected", "true");
+    expect(image.getAttribute("src")).toMatch(/^\/cameras\/cam-push\/live\.mjpg\?t=\d+$/);
+  });
 });
