@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -76,20 +77,42 @@ func main() {
 	camMgr.StartAll()
 	defer camMgr.StopAll()
 
-	authMgr := auth.NewManager(cfg.Auth.Username, cfg.Auth.PasswordHash)
+	sessionSecret := strings.TrimSpace(cfg.Auth.SessionSecret)
+	if sessionSecret == "" {
+		sessionSecret, err = auth.LoadOrCreateSessionSecret(filepath.Join(cfg.Storage.Path, ".session_secret"))
+		if err != nil {
+			log.Fatalf("erro ao preparar segredo de sessão: %v", err)
+		}
+	}
+	authMgr := auth.NewManagerWithConfig(cfg.Auth.Username, cfg.Auth.PasswordHash, sessionSecret, db)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	go st.RunIndexer(ctx, 30*time.Second)
 	go st.RunCleanupLoop(ctx, 2*time.Minute)
+	go func() {
+		ticker := time.NewTicker(1 * time.Hour)
+		defer ticker.Stop()
+		for {
+			_ = db.PruneExpiredRevokedSessions()
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
 
 	frontendDir := "web/frontend/dist"
 	srv := api.NewServerWithManager(cfg, db, st, camMgr, authMgr, frontendDir)
 
 	httpServer := &http.Server{
-		Addr:    fmt.Sprintf(":%d", cfg.Server.Port),
-		Handler: srv.Routes(),
+		Addr:              fmt.Sprintf(":%d", cfg.Server.Port),
+		Handler:           srv.Routes(),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	go func() {

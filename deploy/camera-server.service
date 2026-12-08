@@ -17,9 +17,16 @@ LimitNOFILE=65536
 StandardOutput=journal
 StandardError=journal
 
-# Hardening básico (ajuste StorageDir se necessário)
+# Hardening (ajuste ReadWritePaths se storage.path for diferente)
+UMask=0027
 NoNewPrivileges=true
 ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectProc=invisible
+RestrictSUIDSGID=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
 ReadWritePaths=/srv/camera
 
 [Install]

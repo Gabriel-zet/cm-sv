@@ -283,3 +283,37 @@ func TestCameraAndStorageSettingsSeedAndUpsert(t *testing.T) {
 		t.Fatalf("expected updated storage settings 70/55, got %+v", gotStorage)
 	}
 }
+
+func TestRevokedSessionsLifecycle(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "sessions.db"))
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	revoked, err := db.IsSessionRevoked("unknown-jti")
+	if err != nil || revoked {
+		t.Fatalf("expected unknown jti not revoked, got revoked=%v err=%v", revoked, err)
+	}
+
+	if err := db.RevokeSession("jti-active", time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("RevokeSession active failed: %v", err)
+	}
+	if err := db.RevokeSession("jti-expired", time.Now().Add(-time.Minute)); err != nil {
+		t.Fatalf("RevokeSession expired failed: %v", err)
+	}
+
+	if ok, err := db.IsSessionRevoked("jti-active"); err != nil || !ok {
+		t.Fatalf("expected jti-active to be revoked, got ok=%v err=%v", ok, err)
+	}
+
+	if err := db.PruneExpiredRevokedSessions(); err != nil {
+		t.Fatalf("PruneExpiredRevokedSessions failed: %v", err)
+	}
+	if ok, err := db.IsSessionRevoked("jti-expired"); err != nil || ok {
+		t.Fatalf("expected expired jti to be pruned, got ok=%v err=%v", ok, err)
+	}
+	if ok, err := db.IsSessionRevoked("jti-active"); err != nil || !ok {
+		t.Fatalf("expected active jti to remain after prune, got ok=%v err=%v", ok, err)
+	}
+}

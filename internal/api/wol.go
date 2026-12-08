@@ -2,6 +2,7 @@ package api
 
 import (
 	"errors"
+	"log"
 	"net"
 	"net/http"
 	"time"
@@ -42,7 +43,8 @@ func sendWOL(mac string) error {
 // WakeHandler trata POST /wake . Espera {"mac":"aa:bb:cc:dd:ee:ff"}.
 func (s *Server) WakeHandler(w http.ResponseWriter, r *http.Request) {
 	if err := sendWOL(s.cfg.WakeMAC); err != nil {
-		http.Error(w, "falha ao enviar WOL: "+err.Error(), http.StatusInternalServerError)
+		log.Printf("[wol] falha ao enviar magic packet: %v", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "falha ao enviar Wake-on-LAN"})
 		return
 	}
 

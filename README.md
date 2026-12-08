@@ -111,6 +111,9 @@ Gere um hash para a senha do painel e/ou um token dedicado para câmeras externa
 ./hashgen -token
 # token: <token-para-o-dispositivo-remoto>
 # ingest_token_hash: sha256$<hash>
+
+./hashgen -secret
+# <segredo-aleatorio-para-auth.session_secret>
 ```
 
 Preencha `configs/config.json` (usando `cameras[]` para múltiplas câmeras ou o bloco legado `camera` para câmera única — ambos são compatíveis):
@@ -128,7 +131,7 @@ Preencha `configs/config.json` (usando `cameras[]` para múltiplas câmeras ou o
 - `storage.segment_minutes`: duração inicial dos segmentos;
 - `server.port`: porta HTTP;
 - `wake_mac`: MAC usado pelo Wake-on-LAN;
-- `auth.username` e `auth.password_hash`: credenciais da aplicação.
+- `auth.username`, `auth.password_hash` e `auth.session_secret` (opcional): credenciais da aplicação e segredo HMAC para manter sessões do PWA válidas entre reinícios (se `session_secret` for omitido, o servidor gera e persiste automaticamente em `<storage.path>/.session_secret` com permissão `0600`).
 
 Ajustes operacionais feitos via painel/API (nome amigável, `enabled`, `quota_pct`, `segment_minutes`, `offline_after_seconds`, `max_usage` e `target_low`) são persistidos no banco SQLite (`camera.db` dentro de `storage.path`), preservando `configs/config.json` como somente-leitura sob `systemd` (`ProtectSystem=strict`).
 

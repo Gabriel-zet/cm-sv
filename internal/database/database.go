@@ -74,6 +74,10 @@ func Open(path string) (*DB, error) {
 		target_low INTEGER NOT NULL,
 		updated_at DATETIME NOT NULL
 	);
+	CREATE TABLE IF NOT EXISTS revoked_sessions (
+		jti TEXT PRIMARY KEY,
+		expires_at DATETIME NOT NULL
+	);
 	`
 	if _, err := conn.Exec(baseSchema); err != nil {
 		_ = conn.Close()
@@ -89,6 +93,7 @@ func Open(path string) (*DB, error) {
 	CREATE INDEX IF NOT EXISTS idx_videos_created_at ON videos(created_at);
 	CREATE INDEX IF NOT EXISTS idx_videos_status_created_at ON videos(status, created_at);
 	CREATE INDEX IF NOT EXISTS idx_videos_camera_status_created_at ON videos(camera_id, status, created_at);
+	CREATE INDEX IF NOT EXISTS idx_revoked_sessions_expires_at ON revoked_sessions(expires_at);
 	`
 	if _, err := conn.Exec(indexSchema); err != nil {
 		_ = conn.Close()
@@ -569,4 +574,35 @@ func (d *DB) GetStorageSettings() (*StorageSettings, error) {
 		return nil, err
 	}
 	return &s, nil
+}
+
+// --- Sessões revogadas (persistência de logout entre reinícios) ---
+
+func (d *DB) RevokeSession(jti string, expiresAt time.Time) error {
+	if jti == "" {
+		return nil
+	}
+	_, err := d.conn.Exec(
+		`INSERT INTO revoked_sessions (jti, expires_at) VALUES (?, ?)
+		 ON CONFLICT(jti) DO UPDATE SET expires_at = excluded.expires_at`,
+		jti, expiresAt.UTC(),
+	)
+	return err
+}
+
+func (d *DB) IsSessionRevoked(jti string) (bool, error) {
+	if jti == "" {
+		return false, nil
+	}
+	var count int
+	err := d.conn.QueryRow(
+		`SELECT COUNT(*) FROM revoked_sessions WHERE jti = ? AND expires_at > ?`,
+		jti, time.Now().UTC(),
+	).Scan(&count)
+	return count > 0, err
+}
+
+func (d *DB) PruneExpiredRevokedSessions() error {
+	_, err := d.conn.Exec(`DELETE FROM revoked_sessions WHERE expires_at <= ?`, time.Now().UTC())
+	return err
 }
