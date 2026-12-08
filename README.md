@@ -101,11 +101,15 @@ Crie a configuração local a partir do exemplo:
 cp configs/config.example.json configs/config.json
 ```
 
-Gere um hash para a senha:
+Gere um hash para a senha do painel e/ou um token dedicado para câmeras externas (`push_ingest`):
 
 ```bash
 ./hashgen "sua-senha-aqui"
 # pbkdf2$100000$<salt>$<hash>
+
+./hashgen -token
+# token: <token-para-o-dispositivo-remoto>
+# ingest_token_hash: sha256$<hash>
 ```
 
 Preencha `configs/config.json` (usando `cameras[]` para múltiplas câmeras ou o bloco legado `camera` para câmera única — ambos são compatíveis):
@@ -199,6 +203,14 @@ Todas as rotas abaixo, exceto `/api/login`, exigem sessão autenticada:
 | GET | `/cameras/{id}/live.m3u8` | playlist HLS ao vivo de uma câmera específica |
 | GET | `/cameras/{id}/{segment}` | segmento HLS ao vivo de uma câmera específica |
 
+Rotas de ingestão para câmeras `push_ingest` (autenticadas via header `Authorization: Bearer <token>` ou `X-Ingest-Token`, nunca por query string):
+
+| Método | Rota | Descrição |
+|---|---|---|
+| POST | `/api/ingest/{id}/heartbeat` | registra presença/telemetria e retorna `segment_minutes` e `live_viewers` |
+| POST | `/api/ingest/{id}/segment` | recebe `.mp4` com validação `ffprobe`, escrita atômica e idempotência |
+| POST | `/api/ingest/{id}/live` | recebe frame `image/jpeg` ou stream `multipart/x-mixed-replace` para ao vivo |
+
 ## Acesso remoto e PWA no celular
 
 Por padrão, o servidor deve ser usado na rede local. Para acesso externo,
@@ -223,10 +235,10 @@ Depois, abra `https://<nome-do-notebook>.<sua-tailnet>.ts.net` no celular:
 
 ## Próximos passos planejados
 
-A fundação multi-câmera, o controle de cotas no SQLite, a estabilidade de FFmpeg/HLS/MJPEG e o suporte a PWA já foram entregues. Próximas etapas planejadas:
+A fundação multi-câmera, o controle de cotas no SQLite, o aceite de câmeras externas (`push_ingest`), a estabilidade de FFmpeg/HLS/MJPEG e o suporte a PWA já foram entregues. Próximas etapas planejadas:
 
-- aceite de câmeras externas via `push_ingest` (upload atômico de segmentos, heartbeat e live push via Tailscale);
 - interface multi-câmera e edição de cotas/parâmetros no painel frontend;
+- guia/script de referência para dispositivo remoto (Termux + FFmpeg + Tailscale);
 - testes de integração Linux ponta a ponta com FFmpeg sintético.
 
 ## Limitações conhecidas

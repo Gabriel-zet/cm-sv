@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,6 +22,20 @@ import (
 )
 
 const fallbackDefaultCameraID = "camera-01"
+
+var (
+	ErrInvalidFilename = errors.New("nome de arquivo inválido")
+	ErrEmptySegment    = errors.New("segmento vazio")
+	ErrSegmentTooLarge = errors.New("segmento excede o tamanho máximo permitido")
+	ErrInvalidMedia    = errors.New("arquivo MP4 inválido")
+
+	validSegmentFilenamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}\.mp4$`)
+)
+
+type IngestResult struct {
+	Video     *database.Video `json:"video"`
+	Duplicate bool            `json:"duplicate"`
+}
 
 type Manager struct {
 	dir             string
@@ -412,4 +429,113 @@ func (m *Manager) EstimateCleanup() CleanupEstimate {
 
 	secondsUntil := int64(remainingBytes / bytesPerSecond)
 	return CleanupEstimate{Available: true, SecondsUntil: secondsUntil}
+}
+
+// IngestSegment recebe um segmento MP4 enviado por câmera externa, valida via ffprobe,
+// salva de forma atômica em recordings/<camera_id>/ e indexa no SQLite de modo idempotente.
+func (m *Manager) IngestSegment(cameraID, filename string, body io.Reader, maxBytes int64) (*IngestResult, error) {
+	cameraID = strings.TrimSpace(cameraID)
+	filename = strings.TrimSpace(filename)
+	if cameraID == "" || strings.Contains(cameraID, "..") || strings.ContainsAny(cameraID, "/\\") {
+		return nil, ErrInvalidFilename
+	}
+	if strings.Contains(filename, "..") || strings.ContainsAny(filename, "/\\") || !validSegmentFilenamePattern.MatchString(filename) {
+		return nil, ErrInvalidFilename
+	}
+
+	storedFilename := filename
+	prefix := cameraID + "_"
+	if !strings.HasPrefix(storedFilename, prefix) {
+		storedFilename = prefix + filename
+	}
+
+	if existing, err := m.db.GetVideoByFilename(storedFilename); err == nil && existing != nil {
+		if existing.CameraID == cameraID {
+			if _, statErr := os.Stat(existing.Path); statErr == nil {
+				return &IngestResult{Video: existing, Duplicate: true}, nil
+			}
+		}
+		return nil, fmt.Errorf("%w: conflito de arquivo existente", ErrInvalidFilename)
+	}
+
+	camDir := m.RecordingsDirForCamera(cameraID)
+	if err := os.MkdirAll(camDir, 0755); err != nil {
+		return nil, fmt.Errorf("erro ao criar diretório de gravações da câmera: %w", err)
+	}
+
+	tmpFile, err := os.CreateTemp(camDir, ".ingest-*.tmp")
+	if err != nil {
+		return nil, fmt.Errorf("erro ao criar arquivo temporário: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	keepTmp := false
+	defer func() {
+		if !keepTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	var n int64
+	if maxBytes > 0 {
+		n, err = io.Copy(tmpFile, io.LimitReader(body, maxBytes+1))
+	} else {
+		n, err = io.Copy(tmpFile, body)
+	}
+	if err != nil {
+		_ = tmpFile.Close()
+		return nil, fmt.Errorf("erro ao gravar segmento: %w", err)
+	}
+	if n == 0 {
+		_ = tmpFile.Close()
+		return nil, ErrEmptySegment
+	}
+	if maxBytes > 0 && n > maxBytes {
+		_ = tmpFile.Close()
+		return nil, ErrSegmentTooLarge
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return nil, fmt.Errorf("erro ao sincronizar arquivo em disco: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return nil, fmt.Errorf("erro ao fechar arquivo temporário: %w", err)
+	}
+
+	duration, ok := probeDuration(tmpPath)
+	if !ok {
+		return nil, ErrInvalidMedia
+	}
+
+	if err := os.Chmod(tmpPath, 0644); err != nil {
+		return nil, fmt.Errorf("erro ao ajustar permissão do segmento: %w", err)
+	}
+
+	finalPath := filepath.Join(camDir, storedFilename)
+	if err := os.Rename(tmpPath, finalPath); err != nil {
+		return nil, fmt.Errorf("erro ao mover segmento para destino final: %w", err)
+	}
+	keepTmp = true
+
+	createdAt := parseTimestampFromFilename(storedFilename, time.Now())
+	video := &database.Video{
+		CameraID:  cameraID,
+		Filename:  storedFilename,
+		Path:      finalPath,
+		CreatedAt: createdAt,
+		Duration:  duration,
+		Size:      n,
+		Status:    "complete",
+	}
+
+	id, err := m.db.InsertVideo(video)
+	if err != nil {
+		if existing, getErr := m.db.GetVideoByFilename(storedFilename); getErr == nil && existing != nil && existing.CameraID == cameraID {
+			return &IngestResult{Video: existing, Duplicate: true}, nil
+		}
+		_ = os.Remove(finalPath)
+		return nil, fmt.Errorf("erro ao indexar segmento no banco: %w", err)
+	}
+	video.ID = id
+	log.Printf("[storage] segmento ingerido (%s): %s (%.1fMB, %ds)", cameraID, storedFilename, float64(n)/1024/1024, duration)
+	return &IngestResult{Video: video, Duplicate: false}, nil
 }

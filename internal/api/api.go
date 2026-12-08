@@ -3,8 +3,10 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"mime"
+	"mime/multipart"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -94,6 +96,11 @@ func (s *Server) Routes() http.Handler {
 	// autenticação (públicas)
 	mux.HandleFunc("POST /api/login", s.handleLogin)
 	mux.HandleFunc("POST /api/logout", s.handleLogout)
+
+	// ingestão de câmeras externas push_ingest (autenticação por token dedicado)
+	mux.HandleFunc("POST /api/ingest/{id}/heartbeat", s.handleIngestHeartbeat)
+	mux.HandleFunc("POST /api/ingest/{id}/segment", s.handleIngestSegment)
+	mux.HandleFunc("POST /api/ingest/{id}/live", s.handleIngestLive)
 
 	// rotas protegidas
 	protected := http.NewServeMux()
@@ -254,6 +261,9 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 			}
 			if rt.LiveMJPEG != nil {
 				mjpegClients += rt.LiveMJPEG.ClientCount()
+			}
+			if rt.PushLive != nil {
+				mjpegClients += rt.PushLive.ClientCount()
 			}
 		}
 	} else {
@@ -787,11 +797,37 @@ func (s *Server) handleCameraLiveMJPEG(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if !rt.GetSettings().Enabled || rt.LiveMJPEG == nil {
+	if !rt.GetSettings().Enabled {
+		http.Error(w, "stream ao vivo indisponível para esta câmera", http.StatusServiceUnavailable)
+		return
+	}
+	if rt.Config.Mode == config.CameraModePushIngest {
+		s.servePushLiveMJPEG(w, r, rt.PushLive)
+		return
+	}
+	if rt.LiveMJPEG == nil {
 		http.Error(w, "stream ao vivo indisponível para esta câmera", http.StatusServiceUnavailable)
 		return
 	}
 	s.serveLiveMJPEG(w, r, rt.LiveHLS, rt.LiveMJPEG)
+}
+
+func (s *Server) servePushLiveMJPEG(w http.ResponseWriter, r *http.Request, hub *recorder.PushLiveHub) {
+	if hub == nil {
+		http.Error(w, "stream ao vivo indisponível", http.StatusServiceUnavailable)
+		return
+	}
+	frames, unsubscribe, err := hub.Subscribe()
+	if err != nil {
+		if errors.Is(err, recorder.ErrPushLiveUnavailable) || errors.Is(err, recorder.ErrMJPEGClientLimitReached) {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		http.Error(w, "erro ao iniciar stream MJPEG", http.StatusInternalServerError)
+		return
+	}
+	defer unsubscribe()
+	s.streamMJPEGFrames(w, r, frames, hub.ClientCount())
 }
 
 /*
@@ -823,8 +859,11 @@ func (s *Server) serveLiveMJPEG(w http.ResponseWriter, r *http.Request, live *re
 		return
 	}
 	defer unsubscribe()
+	s.streamMJPEGFrames(w, r, frames, mjpeg.ClientCount())
+}
 
-	log.Printf("[live-mjpeg] cliente conectado (%s, ativos=%d)", r.RemoteAddr, mjpeg.ClientCount())
+func (s *Server) streamMJPEGFrames(w http.ResponseWriter, r *http.Request, frames <-chan []byte, activeCount int) {
+	log.Printf("[live-mjpeg] cliente conectado (%s, ativos=%d)", r.RemoteAddr, activeCount)
 
 	w.Header().Set("Content-Type", "multipart/x-mixed-replace; boundary=ffmpeg")
 	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
@@ -849,5 +888,212 @@ func (s *Server) serveLiveMJPEG(w http.ResponseWriter, r *http.Request, live *re
 				flusher.Flush()
 			}
 		}
+	}
+}
+
+// --- Ingestão push_ingest (câmeras externas) ---
+
+func extractIngestToken(r *http.Request) string {
+	authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(authHeader) >= 7 && strings.EqualFold(authHeader[:7], "Bearer ") {
+		return strings.TrimSpace(authHeader[7:])
+	}
+	return strings.TrimSpace(r.Header.Get("X-Ingest-Token"))
+}
+
+func (s *Server) authenticateIngestCamera(w http.ResponseWriter, r *http.Request) (*camera.CameraRuntime, bool) {
+	if s.camMgr == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "câmera não encontrada"})
+		return nil, false
+	}
+	id := r.PathValue("id")
+	rt, ok := s.camMgr.Get(id)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "câmera não encontrada"})
+		return nil, false
+	}
+	if rt.Config.Mode != config.CameraModePushIngest {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "câmera não está configurada em modo push_ingest"})
+		return nil, false
+	}
+	token := extractIngestToken(r)
+	if !auth.VerifyIngestToken(token, rt.Config.IngestTokenHash) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "token de ingestão inválido"})
+		return nil, false
+	}
+	if !rt.GetSettings().Enabled {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "câmera desativada"})
+		return nil, false
+	}
+	return rt, true
+}
+
+func (s *Server) handleIngestHeartbeat(w http.ResponseWriter, r *http.Request) {
+	rt, ok := s.authenticateIngestCamera(w, r)
+	if !ok {
+		return
+	}
+
+	var tel *camera.HeartbeatTelemetry
+	if r.Body != nil {
+		bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 16*1024))
+		if err == nil && len(strings.TrimSpace(string(bodyBytes))) > 0 {
+			var parsed camera.HeartbeatTelemetry
+			if err := json.Unmarshal(bodyBytes, &parsed); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "payload de telemetria inválido"})
+				return
+			}
+			tel = &parsed
+		}
+	}
+
+	rt.RecordHeartbeatWithTelemetry(time.Now(), tel)
+
+	settings := rt.GetSettings()
+	liveViewers := 0
+	if rt.PushLive != nil {
+		liveViewers = rt.PushLive.ClientCount()
+	}
+
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"status":          "ok",
+		"camera_id":       rt.Config.ID,
+		"segment_minutes": settings.SegmentMin,
+		"live_viewers":    liveViewers,
+	})
+}
+
+func (s *Server) handleIngestSegment(w http.ResponseWriter, r *http.Request) {
+	rt, ok := s.authenticateIngestCamera(w, r)
+	if !ok {
+		return
+	}
+	if s.storage == nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "storage indisponível"})
+		return
+	}
+
+	filename := strings.TrimSpace(r.URL.Query().Get("filename"))
+	if filename == "" {
+		filename = strings.TrimSpace(r.Header.Get("X-Segment-Filename"))
+	}
+	if filename == "" {
+		filename = time.Now().Format("2006-01-02_15-04-05") + ".mp4"
+	}
+
+	maxMB := rt.Config.MaxSegmentMB
+	if maxMB <= 0 {
+		maxMB = 256
+	}
+	maxBytes := int64(maxMB) * 1024 * 1024
+
+	res, err := s.storage.IngestSegment(rt.Config.ID, filename, r.Body, maxBytes)
+	if err != nil {
+		switch {
+		case errors.Is(err, storage.ErrSegmentTooLarge):
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": err.Error()})
+		case errors.Is(err, storage.ErrInvalidFilename), errors.Is(err, storage.ErrEmptySegment), errors.Is(err, storage.ErrInvalidMedia):
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		default:
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		}
+		return
+	}
+
+	rt.RecordHeartbeat(time.Now())
+	statusCode := http.StatusCreated
+	if res.Duplicate {
+		statusCode = http.StatusOK
+	}
+	writeJSON(w, statusCode, res)
+}
+
+func (s *Server) handleIngestLive(w http.ResponseWriter, r *http.Request) {
+	rt, ok := s.authenticateIngestCamera(w, r)
+	if !ok {
+		return
+	}
+	if rt.PushLive == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "live push indisponível"})
+		return
+	}
+
+	mediaType, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil {
+		writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{"error": "Content-Type inválido"})
+		return
+	}
+
+	switch strings.ToLower(mediaType) {
+	case "image/jpeg":
+		payload, err := io.ReadAll(io.LimitReader(r.Body, recorder.MaxPushFrameBytes+1))
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "erro ao ler frame JPEG"})
+			return
+		}
+		if len(payload) > recorder.MaxPushFrameBytes {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": recorder.ErrPushFrameTooLarge.Error()})
+			return
+		}
+		if err := rt.PushLive.PublishFrame(payload); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		rt.RecordHeartbeat(time.Now())
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+
+	case "multipart/x-mixed-replace":
+		boundary := params["boundary"]
+		if boundary == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "boundary multipart ausente"})
+			return
+		}
+		doneStream, err := rt.PushLive.BeginStream()
+		if err != nil {
+			if errors.Is(err, recorder.ErrPushStreamAlreadyActive) {
+				writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		defer doneStream()
+
+		now := time.Now()
+		rt.RecordHeartbeat(now)
+		lastHB := now
+
+		mr := multipart.NewReader(r.Body, boundary)
+		for {
+			part, err := mr.NextPart()
+			if err != nil {
+				break
+			}
+			payload, readErr := io.ReadAll(io.LimitReader(part, recorder.MaxPushFrameBytes+1))
+			_ = part.Close()
+			if readErr != nil {
+				break
+			}
+			if len(payload) == 0 {
+				continue
+			}
+			if len(payload) > recorder.MaxPushFrameBytes {
+				writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": recorder.ErrPushFrameTooLarge.Error()})
+				return
+			}
+			if err := rt.PushLive.PublishFrame(payload); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+			if time.Since(lastHB) >= 5*time.Second {
+				now = time.Now()
+				rt.RecordHeartbeat(now)
+				lastHB = now
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+
+	default:
+		writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{"error": "use image/jpeg ou multipart/x-mixed-replace"})
 	}
 }

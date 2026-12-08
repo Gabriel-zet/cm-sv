@@ -19,15 +19,23 @@ const defaultMaxMJPEGClients = 2
 
 var ErrCameraNotFound = errors.New("câmera não encontrada")
 
+type HeartbeatTelemetry struct {
+	QueueDepth int    `json:"queue_depth,omitempty"`
+	BatteryPct *int   `json:"battery_pct,omitempty"`
+	SourceInfo string `json:"source_info,omitempty"`
+}
+
 type CameraRuntime struct {
 	Config    config.CameraConfig
 	Recorder  *recorder.Recorder
 	LiveHLS   *recorder.LiveHLS
 	LiveMJPEG *recorder.LiveMJPEG
+	PushLive  *recorder.PushLiveHub
 
-	mu       sync.RWMutex
-	Settings database.CameraSettings
-	lastSeen time.Time
+	mu        sync.RWMutex
+	Settings  database.CameraSettings
+	lastSeen  time.Time
+	telemetry *HeartbeatTelemetry
 }
 
 func (rt *CameraRuntime) GetSettings() database.CameraSettings {
@@ -43,12 +51,38 @@ func (rt *CameraRuntime) SetSettings(s database.CameraSettings) {
 }
 
 func (rt *CameraRuntime) RecordHeartbeat(at time.Time) {
+	rt.RecordHeartbeatWithTelemetry(at, nil)
+}
+
+func (rt *CameraRuntime) RecordHeartbeatWithTelemetry(at time.Time, tel *HeartbeatTelemetry) {
 	if at.IsZero() {
 		at = time.Now()
 	}
 	rt.mu.Lock()
 	rt.lastSeen = at
+	if tel != nil {
+		cp := *tel
+		if tel.BatteryPct != nil {
+			b := *tel.BatteryPct
+			cp.BatteryPct = &b
+		}
+		rt.telemetry = &cp
+	}
 	rt.mu.Unlock()
+}
+
+func (rt *CameraRuntime) Telemetry() *HeartbeatTelemetry {
+	rt.mu.RLock()
+	defer rt.mu.RUnlock()
+	if rt.telemetry == nil {
+		return nil
+	}
+	cp := *rt.telemetry
+	if rt.telemetry.BatteryPct != nil {
+		b := *rt.telemetry.BatteryPct
+		cp.BatteryPct = &b
+	}
+	return &cp
 }
 
 func (rt *CameraRuntime) LastSeen() time.Time {
@@ -58,20 +92,21 @@ func (rt *CameraRuntime) LastSeen() time.Time {
 }
 
 type CameraSummary struct {
-	ID                  string          `json:"id"`
-	Name                string          `json:"name"`
-	Mode                string          `json:"mode"`
-	Enabled             bool            `json:"enabled"`
-	Online              bool            `json:"online"`
-	QuotaPct            float64         `json:"quota_pct"`
-	SegmentMin          int             `json:"segment_minutes"`
-	OfflineAfterSeconds int             `json:"offline_after_seconds"`
-	UsedBytes           int64           `json:"used_bytes"`
-	LastSeen            *time.Time      `json:"last_seen,omitempty"`
-	LiveStreaming       bool            `json:"live_streaming"`
-	LiveMJPEGClients    int             `json:"live_mjpeg_clients"`
-	Recording           recorder.Status `json:"recording"`
-	LatestVideo         *database.Video `json:"latest_video,omitempty"`
+	ID                  string              `json:"id"`
+	Name                string              `json:"name"`
+	Mode                string              `json:"mode"`
+	Enabled             bool                `json:"enabled"`
+	Online              bool                `json:"online"`
+	QuotaPct            float64             `json:"quota_pct"`
+	SegmentMin          int                 `json:"segment_minutes"`
+	OfflineAfterSeconds int                 `json:"offline_after_seconds"`
+	UsedBytes           int64               `json:"used_bytes"`
+	LastSeen            *time.Time          `json:"last_seen,omitempty"`
+	Telemetry           *HeartbeatTelemetry `json:"telemetry,omitempty"`
+	LiveStreaming       bool                `json:"live_streaming"`
+	LiveMJPEGClients    int                 `json:"live_mjpeg_clients"`
+	Recording           recorder.Status     `json:"recording"`
+	LatestVideo         *database.Video     `json:"latest_video,omitempty"`
 }
 
 type Manager struct {
@@ -160,6 +195,8 @@ func NewManager(cfg *config.Config, db *database.DB, recordingsDir, hlsDir, logs
 			rt.Recorder = rec
 			rt.LiveHLS = recorder.NewLiveHLS(cam.RTSP, camHLSDir, camLiveLogPath)
 			rt.LiveMJPEG = recorder.NewLiveMJPEG(cam.RTSP, defaultMaxMJPEGClients)
+		} else if cam.Mode == config.CameraModePushIngest {
+			rt.PushLive = recorder.NewPushLiveHub(defaultMaxMJPEGClients)
 		}
 
 		m.order = append(m.order, rt)
@@ -195,6 +232,9 @@ func (m *Manager) StopAllLive() {
 		if rt.LiveHLS != nil {
 			rt.LiveHLS.Stop()
 		}
+		if rt.PushLive != nil {
+			rt.PushLive.Stop()
+		}
 	}
 }
 
@@ -210,6 +250,9 @@ func (m *Manager) StopAll() {
 		}
 		if rt.LiveHLS != nil {
 			rt.LiveHLS.Stop()
+		}
+		if rt.PushLive != nil {
+			rt.PushLive.Stop()
 		}
 		if rt.Recorder != nil {
 			rt.Recorder.Stop()
@@ -321,6 +364,8 @@ func (m *Manager) ApplySettings(id string, updated database.CameraSettings) (dat
 			}
 			rt.Recorder.Start()
 		}
+	} else if rt.Config.Mode == config.CameraModePushIngest && !updated.Enabled && rt.PushLive != nil {
+		rt.PushLive.Stop()
 	}
 
 	return updated, nil
@@ -357,10 +402,15 @@ func (m *Manager) Summary(rt *CameraRuntime, usedBytes int64) CameraSummary {
 	if rt.Recorder != nil {
 		recStatus = rt.Recorder.GetStatus()
 	}
-	liveStreaming := (rt.LiveHLS != nil && rt.LiveHLS.IsRunning()) || (rt.LiveMJPEG != nil && rt.LiveMJPEG.IsRunning())
+	liveStreaming := (rt.LiveHLS != nil && rt.LiveHLS.IsRunning()) ||
+		(rt.LiveMJPEG != nil && rt.LiveMJPEG.IsRunning()) ||
+		(rt.PushLive != nil && rt.PushLive.IsLive())
 	mjpegClients := 0
 	if rt.LiveMJPEG != nil {
-		mjpegClients = rt.LiveMJPEG.ClientCount()
+		mjpegClients += rt.LiveMJPEG.ClientCount()
+	}
+	if rt.PushLive != nil {
+		mjpegClients += rt.PushLive.ClientCount()
 	}
 	var latest *database.Video
 	if m.db != nil {
@@ -383,6 +433,7 @@ func (m *Manager) Summary(rt *CameraRuntime, usedBytes int64) CameraSummary {
 		OfflineAfterSeconds: s.OfflineAfterSeconds,
 		UsedBytes:           usedBytes,
 		LastSeen:            lastSeenPtr,
+		Telemetry:           rt.Telemetry(),
 		LiveStreaming:       liveStreaming,
 		LiveMJPEGClients:    mjpegClients,
 		Recording:           recStatus,

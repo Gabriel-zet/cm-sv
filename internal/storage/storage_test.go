@@ -1,8 +1,11 @@
 package storage
 
 import (
+	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -319,5 +322,85 @@ func TestCleanupOnceUsesLiveSQLiteStorageSettings(t *testing.T) {
 
 	if _, err := db.GetVideoByFilename("v1.mp4"); err == nil {
 		t.Errorf("expected cleanupOnce to use live SQLite storage settings (50/40) and delete v1.mp4")
+	}
+}
+
+func TestIngestSegmentAtomicIdempotentAndValidated(t *testing.T) {
+	script := `#!/bin/sh
+for last; do :; done
+if grep -q "VALID_MOOV" "$last" 2>/dev/null; then
+  printf '{"format":{"duration":"120.5"}}\n'
+  exit 0
+fi
+exit 1
+`
+	setupFakeFFprobe(t, script)
+
+	videoDir := t.TempDir()
+	db, err := database.Open(filepath.Join(t.TempDir(), "ingest.db"))
+	if err != nil {
+		t.Fatalf("Open db failed: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	m := New(videoDir, db, 80, 60, 10)
+
+	// Invalid filenames rejected before creating files
+	for _, bad := range []string{"../evil.mp4", "sub/a.mp4", "clip.avi", ".hidden.mp4", ""} {
+		if _, err := m.IngestSegment("cam-ext", bad, bytes.NewReader([]byte("VALID_MOOV")), 1024); !errors.Is(err, ErrInvalidFilename) {
+			t.Errorf("IngestSegment(%q): expected ErrInvalidFilename, got %v", bad, err)
+		}
+	}
+
+	// Empty body rejected
+	if _, err := m.IngestSegment("cam-ext", "2026-12-08_15-00-00.mp4", bytes.NewReader(nil), 1024); !errors.Is(err, ErrEmptySegment) {
+		t.Fatalf("expected ErrEmptySegment, got %v", err)
+	}
+
+	// Oversized payload rejected and no temp files left behind
+	if _, err := m.IngestSegment("cam-ext", "2026-12-08_15-00-00.mp4", bytes.NewReader(make([]byte, 200)), 100); !errors.Is(err, ErrSegmentTooLarge) {
+		t.Fatalf("expected ErrSegmentTooLarge, got %v", err)
+	}
+
+	// Corrupt MP4 rejected by ffprobe and leaves no .tmp or .mp4
+	if _, err := m.IngestSegment("cam-ext", "2026-12-08_15-00-00.mp4", bytes.NewReader([]byte("CORRUPT_DATA")), 1024); !errors.Is(err, ErrInvalidMedia) {
+		t.Fatalf("expected ErrInvalidMedia, got %v", err)
+	}
+	camDir := filepath.Join(videoDir, "cam-ext")
+	if entries, err := os.ReadDir(camDir); err == nil {
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".ingest-") || strings.HasSuffix(e.Name(), ".mp4") {
+				t.Fatalf("unexpected leftover file after failed ingest: %s", e.Name())
+			}
+		}
+	}
+
+	// Valid upload -> saved, indexed with cam-ext and Duration=120
+	res, err := m.IngestSegment("cam-ext", "2026-12-08_15-00-00.mp4", bytes.NewReader([]byte("ftypisomVALID_MOOV")), 1024)
+	if err != nil {
+		t.Fatalf("IngestSegment valid failed: %v", err)
+	}
+	if res.Duplicate {
+		t.Fatalf("expected Duplicate=false on first upload")
+	}
+	expectedPath := filepath.Join(camDir, "cam-ext_2026-12-08_15-00-00.mp4")
+	if res.Video == nil || res.Video.Path != expectedPath || res.Video.CameraID != "cam-ext" || res.Video.Duration != 120 {
+		t.Fatalf("unexpected ingested video: %+v", res.Video)
+	}
+	if _, err := os.Stat(expectedPath); err != nil {
+		t.Fatalf("expected file at %s: %v", expectedPath, err)
+	}
+
+	// Idempotent retry of same filename returns Duplicate=true and no second row
+	retryRes, err := m.IngestSegment("cam-ext", "2026-12-08_15-00-00.mp4", bytes.NewReader([]byte("ftypisomVALID_MOOV")), 1024)
+	if err != nil {
+		t.Fatalf("IngestSegment retry failed: %v", err)
+	}
+	if !retryRes.Duplicate {
+		t.Fatalf("expected Duplicate=true on retry")
+	}
+	listed, err := db.ListVideosByCamera("cam-ext", 10, 0)
+	if err != nil || len(listed) != 1 {
+		t.Fatalf("expected exactly 1 video row after retry, got %d (err=%v)", len(listed), err)
 	}
 }
