@@ -35,6 +35,7 @@ describe("PWA assets and service worker registration", () => {
     const sw = readFileSync("public/sw.js", "utf8");
     expect(sw).toContain('"/api/"');
     expect(sw).toContain('"/camera/"');
+    expect(sw).toContain('"/cameras/"');
     expect(sw).toContain('"/stream/"');
   });
 

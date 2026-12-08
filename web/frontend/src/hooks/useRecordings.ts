@@ -10,7 +10,7 @@ type RecordingsState = {
   error: string | null;
 };
 
-export function useRecordings(date: string) {
+export function useRecordings(date: string, cameraId?: string) {
   const [reloadKey, setReloadKey] = useState(0);
   const [state, setState] = useState<RecordingsState>({
     status: "loading",
@@ -22,7 +22,7 @@ export function useRecordings(date: string) {
     let active = true;
     setState({ status: "loading", recordings: [], error: null });
 
-    void getRecordings(date)
+    void getRecordings(date, cameraId)
       .then((recordings) => {
         if (!active) return;
         setState({
@@ -43,7 +43,7 @@ export function useRecordings(date: string) {
     return () => {
       active = false;
     };
-  }, [date, reloadKey]);
+  }, [date, cameraId, reloadKey]);
 
   return {
     ...state,

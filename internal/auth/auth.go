@@ -94,6 +94,44 @@ func VerifyPassword(password, encoded string) bool {
 	return subtle.ConstantTimeCompare(computed, expected) == 1
 }
 
+// --- Tokens de ingestão (câmeras push_ingest) ---
+
+// HashIngestToken gera o hash SHA-256 prefixado ("sha256$<hex>") para tokens aleatórios de ingestão.
+func HashIngestToken(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return "sha256$" + hex.EncodeToString(sum[:])
+}
+
+// GenerateIngestToken gera um token aleatório de 32 bytes (URL-safe) e seu hash correspondente.
+func GenerateIngestToken() (token string, hash string, err error) {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return "", "", err
+	}
+	token = base64.RawURLEncoding.EncodeToString(raw)
+	return token, HashIngestToken(token), nil
+}
+
+// VerifyIngestToken compara um token enviado por câmera push_ingest contra um hash "sha256$<hex>" ou "pbkdf2$...".
+func VerifyIngestToken(token, encoded string) bool {
+	if token == "" || encoded == "" {
+		return false
+	}
+	if strings.HasPrefix(encoded, "pbkdf2$") {
+		return VerifyPassword(token, encoded)
+	}
+	if !strings.HasPrefix(encoded, "sha256$") {
+		return false
+	}
+	hexExpected := strings.TrimPrefix(encoded, "sha256$")
+	expected, err := hex.DecodeString(hexExpected)
+	if err != nil || len(expected) != sha256.Size {
+		return false
+	}
+	computed := sha256.Sum256([]byte(token))
+	return subtle.ConstantTimeCompare(computed[:], expected) == 1
+}
+
 // --- Sessões ---
 
 type session struct {

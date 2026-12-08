@@ -1118,3 +1118,237 @@ button {
     transition: none !important;
   }
 }
+
+/* Multi-câmera e painel de configurações */
+.camera-selector {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.camera-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 36px;
+  padding: 0 12px;
+  border: 1px solid rgb(255 255 255 / 11%);
+  border-radius: 999px;
+  background: rgb(255 255 255 / 4%);
+  color: #d4d4d8;
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+
+.camera-pill.is-selected {
+  border-color: rgb(129 140 248 / 55%);
+  background: rgb(129 140 248 / 20%);
+  color: #fff;
+}
+
+.camera-pill:focus-visible,
+.camera-filter-select:focus-visible,
+.settings-save-button:focus-visible,
+.settings-field input:focus-visible {
+  outline: 2px solid #a5b4fc;
+  outline-offset: 2px;
+}
+
+.camera-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #71717a;
+}
+
+.camera-dot.is-online {
+  background: #34d399;
+}
+
+.recordings-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.camera-filter-select {
+  min-height: 38px;
+  padding: 0 12px;
+  border: 1px solid rgb(255 255 255 / 10%);
+  border-radius: 9px;
+  background: rgb(24 24 27 / 92%);
+  color: #e4e4e7;
+  font-size: 0.78rem;
+}
+
+.camera-tag {
+  display: inline-block;
+  padding: 1px 6px;
+  border: 1px solid rgb(129 140 248 / 30%);
+  border-radius: 5px;
+  background: rgb(129 140 248 / 12%);
+  color: #c7d2fe;
+  font-size: 0.7rem;
+}
+
+.cameras-settings-view {
+  display: grid;
+  gap: 16px;
+}
+
+.settings-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.quota-summary {
+  margin: 0;
+  padding: 6px 12px;
+  border: 1px solid rgb(255 255 255 / 10%);
+  border-radius: 999px;
+  background: rgb(255 255 255 / 4%);
+  color: #d4d4d8;
+  font-size: 0.8rem;
+}
+
+.quota-summary.is-over {
+  border-color: rgb(248 113 113 / 50%);
+  color: #fca5a5;
+}
+
+.settings-panel {
+  display: grid;
+  gap: 14px;
+  padding: 18px;
+  border: 1px solid rgb(255 255 255 / 8%);
+  border-radius: 13px;
+  background: rgb(17 17 19 / 88%);
+}
+
+.settings-panel-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.settings-panel-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #e4e4e7;
+}
+
+.settings-panel-title h2 {
+  margin: 0;
+  font-size: 0.96rem;
+  font-weight: 600;
+}
+
+.camera-card-heading {
+  display: grid;
+  gap: 4px;
+}
+
+.camera-card-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.mode-badge,
+.state-badge,
+.usage-badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  border: 1px solid rgb(255 255 255 / 10%);
+  background: rgb(255 255 255 / 4%);
+  color: #d4d4d8;
+}
+
+.mode-badge {
+  border-color: rgb(129 140 248 / 35%);
+  color: #c7d2fe;
+}
+
+.state-badge.is-online {
+  border-color: rgb(52 211 153 / 40%);
+  color: #6ee7b7;
+}
+
+.camera-id-subtitle,
+.camera-telemetry {
+  margin: 0;
+  color: #a1a1aa;
+  font-size: 0.76rem;
+}
+
+.settings-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 12px;
+  align-items: end;
+}
+
+.settings-grid--two {
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+}
+
+.settings-field {
+  display: grid;
+  gap: 5px;
+  color: #a1a1aa;
+  font-size: 0.76rem;
+}
+
+.settings-field input {
+  min-height: 36px;
+  padding: 0 10px;
+  border: 1px solid rgb(255 255 255 / 12%);
+  border-radius: 8px;
+  background: rgb(9 9 11 / 85%);
+  color: #f4f4f5;
+  font-size: 0.84rem;
+}
+
+.settings-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  color: #e4e4e7;
+  font-size: 0.82rem;
+  cursor: pointer;
+}
+
+.settings-save-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 36px;
+  padding: 0 12px;
+  border: 1px solid rgb(129 140 248 / 45%);
+  border-radius: 9px;
+  background: rgb(129 140 248 / 18%);
+  color: #eef2ff;
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+
+.settings-save-button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.camera-settings-list {
+  display: grid;
+  gap: 14px;
+}

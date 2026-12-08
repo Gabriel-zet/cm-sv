@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, type KeyboardEvent } from "react";
-import { Camera, Clapperboard, LayoutDashboard, LogOut, type LucideIcon } from "lucide-react";
+import { Camera, Clapperboard, LayoutDashboard, LogOut, SlidersHorizontal, type LucideIcon } from "lucide-react";
 import { cn } from "@/lib/utils";
 
-export type AppView = "dashboard" | "live" | "recordings";
+export type AppView = "dashboard" | "live" | "recordings" | "cameras";
 
 type NavigationProps = {
   selectedView: AppView;
@@ -14,6 +14,7 @@ const NAV_ITEMS: { id: AppView; label: string; Icon: LucideIcon }[] = [
   { id: "dashboard", label: "Dashboard", Icon: LayoutDashboard },
   { id: "live", label: "Ao vivo", Icon: Camera },
   { id: "recordings", label: "Gravações", Icon: Clapperboard },
+  { id: "cameras", label: "Câmeras", Icon: SlidersHorizontal },
 ];
 
 export function Navigation({ selectedView, onViewChange, onLogout }: NavigationProps) {

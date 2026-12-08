@@ -1,4 +1,11 @@
-import type { StatusResponse, Video } from "@/types/api";
+import type {
+  CameraSettings,
+  CameraSettingsUpdate,
+  CameraSummary,
+  StatusResponse,
+  StorageSettings,
+  Video,
+} from "@/types/api";
 
 type UnauthorizedListener = () => void;
 const unauthorizedListeners = new Set<UnauthorizedListener>();
@@ -85,8 +92,45 @@ export async function getStatus(): Promise<StatusResponse> {
   return (await response.json()) as StatusResponse;
 }
 
-export async function getRecordings(date: string): Promise<Video[]> {
-  const response = await apiFetch(`/api/videos?date=${date}`);
+export async function getCameras(): Promise<CameraSummary[]> {
+  const response = await apiFetch("/api/cameras");
+  if (!response.ok) throw await responseError(response, "Não foi possível carregar as câmeras");
+  const payload: unknown = await response.json();
+  return Array.isArray(payload) ? (payload as CameraSummary[]) : [];
+}
+
+export async function updateCameraSettings(
+  cameraId: string,
+  settings: CameraSettingsUpdate,
+): Promise<CameraSettings> {
+  const response = await apiFetch(`/api/cameras/${encodeURIComponent(cameraId)}/settings`, {
+    method: "PUT",
+    body: JSON.stringify(settings),
+  });
+  if (!response.ok) throw await responseError(response, "Não foi possível salvar as configurações da câmera");
+  return (await response.json()) as CameraSettings;
+}
+
+export async function getStorageSettings(): Promise<StorageSettings> {
+  const response = await apiFetch("/api/storage/settings");
+  if (!response.ok) throw await responseError(response, "Não foi possível carregar os limites de armazenamento");
+  return (await response.json()) as StorageSettings;
+}
+
+export async function updateStorageSettings(settings: StorageSettings): Promise<StorageSettings> {
+  const response = await apiFetch("/api/storage/settings", {
+    method: "PUT",
+    body: JSON.stringify(settings),
+  });
+  if (!response.ok) throw await responseError(response, "Não foi possível salvar os limites de armazenamento");
+  return (await response.json()) as StorageSettings;
+}
+
+export async function getRecordings(date: string, cameraId?: string): Promise<Video[]> {
+  const query = cameraId
+    ? `date=${encodeURIComponent(date)}&camera_id=${encodeURIComponent(cameraId)}`
+    : `date=${date}`;
+  const response = await apiFetch(`/api/videos?${query}`);
   if (!response.ok) throw await responseError(response, "Não foi possível carregar as gravações");
   const payload: unknown = await response.json();
   return Array.isArray(payload) ? (payload as Video[]) : [];
@@ -102,11 +146,17 @@ export async function wakeComputer(): Promise<void> {
   if (!response.ok) throw await responseError(response, "Falha ao acordar o computador");
 }
 
-export function getLiveMjpegUrl(timestamp = Date.now()): string {
+export function getLiveMjpegUrl(timestamp = Date.now(), cameraId?: string): string {
+  if (cameraId) {
+    return `/cameras/${encodeURIComponent(cameraId)}/live.mjpg?t=${timestamp}`;
+  }
   return `/camera/live.mjpg?t=${timestamp}`;
 }
 
-export function getLiveHlsUrl(): string {
+export function getLiveHlsUrl(cameraId?: string): string {
+  if (cameraId) {
+    return `/cameras/${encodeURIComponent(cameraId)}/live.m3u8`;
+  }
   return "/camera/live.m3u8";
 }
 

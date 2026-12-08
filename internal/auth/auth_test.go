@@ -3,6 +3,7 @@ package auth
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -108,5 +109,51 @@ func TestSetCookieForRequestSetsSecureOnlyOnHTTPS(t *testing.T) {
 	cookiesHTTPS := rrHTTPS.Result().Cookies()
 	if len(cookiesHTTPS) != 1 || !cookiesHTTPS[0].Secure {
 		t.Fatalf("expected Secure cookie when X-Forwarded-Proto=https, got %+v", cookiesHTTPS)
+	}
+}
+
+func TestIngestTokenGenerateHashAndVerify(t *testing.T) {
+	token, hash, err := GenerateIngestToken()
+	if err != nil {
+		t.Fatalf("GenerateIngestToken failed: %v", err)
+	}
+	if token == "" {
+		t.Fatal("expected non-empty token")
+	}
+	if !strings.HasPrefix(hash, "sha256$") || len(hash) != len("sha256$")+64 {
+		t.Fatalf("expected sha256$<64-hex> hash, got %q", hash)
+	}
+	if !VerifyIngestToken(token, hash) {
+		t.Errorf("VerifyIngestToken rejected valid generated token")
+	}
+	if VerifyIngestToken("wrong-token", hash) {
+		t.Errorf("VerifyIngestToken accepted wrong token")
+	}
+
+	pbkdf2Hash, err := HashPassword("my_ingest_secret")
+	if err != nil {
+		t.Fatalf("HashPassword failed: %v", err)
+	}
+	if !VerifyIngestToken("my_ingest_secret", pbkdf2Hash) {
+		t.Errorf("VerifyIngestToken rejected valid pbkdf2 secret")
+	}
+	if VerifyIngestToken("wrong_secret", pbkdf2Hash) {
+		t.Errorf("VerifyIngestToken accepted wrong pbkdf2 secret")
+	}
+
+	invalidCases := []struct {
+		token string
+		hash  string
+	}{
+		{"", hash},
+		{token, ""},
+		{"plain", "plain"},
+		{token, "sha256$nothex"},
+		{token, "sha256$001122"},
+	}
+	for _, tc := range invalidCases {
+		if VerifyIngestToken(tc.token, tc.hash) {
+			t.Errorf("VerifyIngestToken(%q, %q) returned true, expected false", tc.token, tc.hash)
+		}
 	}
 }
