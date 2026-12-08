@@ -1,5 +1,5 @@
 const CACHE_NAME = "dvr-shell-v1";
-const BYPASS_PREFIXES = ["/api/", "/camera/", "/stream/"];
+const BYPASS_PREFIXES = ["/api/", "/camera/", "/cameras/", "/stream/"];
 
 self.addEventListener("install", () => {
   self.skipWaiting();

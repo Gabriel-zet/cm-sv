@@ -205,6 +205,10 @@ func (l *LiveHLS) idleWatchdog(ctx context.Context, cancel context.CancelFunc) {
 	}
 }
 
+func (l *LiveHLS) Dir() string {
+	return l.hlsDir
+}
+
 func (l *LiveHLS) IsRunning() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()

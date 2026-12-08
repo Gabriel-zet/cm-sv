@@ -14,9 +14,9 @@ import (
 
 	"camera-server/internal/api"
 	"camera-server/internal/auth"
+	"camera-server/internal/camera"
 	"camera-server/internal/config"
 	"camera-server/internal/database"
-	"camera-server/internal/recorder"
 	"camera-server/internal/storage"
 )
 
@@ -29,8 +29,13 @@ func main() {
 		log.Fatalf("erro ao carregar configuração: %v", err)
 	}
 
-	if cfg.Camera.RTSP == "" {
-		log.Fatal("camera.rtsp não configurado em config.json")
+	if len(cfg.Cameras) == 0 {
+		log.Fatal("nenhuma câmera configurada em config.json")
+	}
+	for _, cam := range cfg.Cameras {
+		if cam.Mode == config.CameraModeRTSPPull && cam.IsEnabled() && cam.RTSP == "" {
+			log.Fatalf("câmera %s (rtsp_pull) habilitada sem URL rtsp em config.json", cam.ID)
+		}
 	}
 	if cfg.Auth.Username == "" || cfg.Auth.PasswordHash == "" {
 		log.Fatal("auth.username e auth.password_hash precisam estar configurados (use a ferramenta de geração de hash)")
@@ -52,15 +57,24 @@ func main() {
 	}
 	defer db.Close()
 
+	if err := db.SeedStorageSettings(database.StorageSettings{
+		MaxUsage:  cfg.Storage.MaxUsage,
+		TargetLow: cfg.Storage.TargetLow,
+	}); err != nil {
+		log.Fatalf("erro ao inicializar configurações de armazenamento: %v", err)
+	}
+
 	st := storage.New(recordingsDir, db, cfg.Storage.MaxUsage, cfg.Storage.TargetLow, cfg.Storage.SegmentMin)
+	if defCam, ok := cfg.DefaultCamera(); ok {
+		st.SetDefaultCameraID(defCam.ID)
+	}
 
-	ffmpegLogPath := filepath.Join(logsDir, "ffmpeg.log")
-	rec := recorder.New(cfg.Camera.RTSP, recordingsDir, cfg.Storage.SegmentMin, ffmpegLogPath)
-	rec.Start()
-	defer rec.Stop()
-
-	liveLogPath := filepath.Join(logsDir, "ffmpeg-live.log")
-	live := recorder.NewLiveHLS(cfg.Camera.RTSP, hlsDir, liveLogPath)
+	camMgr, err := camera.NewManager(cfg, db, recordingsDir, hlsDir, logsDir)
+	if err != nil {
+		log.Fatalf("erro ao inicializar gerenciador de câmeras: %v", err)
+	}
+	camMgr.StartAll()
+	defer camMgr.StopAll()
 
 	authMgr := auth.NewManager(cfg.Auth.Username, cfg.Auth.PasswordHash)
 
@@ -71,7 +85,7 @@ func main() {
 	go st.RunCleanupLoop(ctx, 2*time.Minute)
 
 	frontendDir := "web/frontend/dist"
-	srv := api.NewServer(cfg, db, st, rec, live, authMgr, frontendDir)
+	srv := api.NewServerWithManager(cfg, db, st, camMgr, authMgr, frontendDir)
 
 	httpServer := &http.Server{
 		Addr:    fmt.Sprintf(":%d", cfg.Server.Port),
@@ -92,9 +106,8 @@ func main() {
 	log.Println("encerrando servidor...")
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer shutdownCancel()
-	httpServer.Shutdown(shutdownCtx)
+	_ = httpServer.Shutdown(shutdownCtx)
 	cancel()
-	rec.Stop()
-	srv.StopLive()
+	camMgr.StopAll()
 	log.Println("encerrado com sucesso")
 }

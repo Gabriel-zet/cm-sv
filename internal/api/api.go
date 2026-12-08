@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"camera-server/internal/auth"
+	"camera-server/internal/camera"
 	"camera-server/internal/config"
 	"camera-server/internal/database"
 	"camera-server/internal/monitor"
@@ -29,6 +30,7 @@ type Server struct {
 	recorder  *recorder.Recorder
 	live      *recorder.LiveHLS
 	mjpeg     *recorder.LiveMJPEG
+	camMgr    *camera.Manager
 	authMgr   *auth.Manager
 	frontend  string
 	startedAt time.Time
@@ -52,8 +54,32 @@ func NewServer(cfg *config.Config, db *database.DB, st *storage.Manager, rec *re
 	}
 }
 
+func NewServerWithManager(cfg *config.Config, db *database.DB, st *storage.Manager, camMgr *camera.Manager, authMgr *auth.Manager, frontendDir string) *Server {
+	srv := &Server{
+		cfg:       cfg,
+		db:        db,
+		storage:   st,
+		camMgr:    camMgr,
+		authMgr:   authMgr,
+		frontend:  frontendDir,
+		startedAt: time.Now(),
+	}
+	if camMgr != nil {
+		if def := camMgr.Default(); def != nil {
+			srv.recorder = def.Recorder
+			srv.live = def.LiveHLS
+			srv.mjpeg = def.LiveMJPEG
+		}
+	}
+	return srv
+}
+
 // StopLive encerra quaisquer streams ao vivo (HLS e MJPEG) de forma determinística.
 func (s *Server) StopLive() {
+	if s.camMgr != nil {
+		s.camMgr.StopAllLive()
+		return
+	}
 	if s.mjpeg != nil {
 		s.mjpeg.Stop()
 	}
@@ -73,6 +99,12 @@ func (s *Server) Routes() http.Handler {
 	protected := http.NewServeMux()
 	protected.HandleFunc("GET /api/health", s.handleHealth)
 	protected.HandleFunc("GET /api/status", s.handleStatus)
+	protected.HandleFunc("GET /api/cameras", s.handleListCameras)
+	protected.HandleFunc("GET /api/cameras/{id}/status", s.handleCameraStatus)
+	protected.HandleFunc("GET /api/cameras/{id}/settings", s.handleGetCameraSettings)
+	protected.HandleFunc("PUT /api/cameras/{id}/settings", s.handleUpdateCameraSettings)
+	protected.HandleFunc("GET /api/storage/settings", s.handleGetStorageSettings)
+	protected.HandleFunc("PUT /api/storage/settings", s.handleUpdateStorageSettings)
 	protected.HandleFunc("GET /api/videos", s.handleListVideos)
 	protected.HandleFunc("GET /api/videos/dates", s.handleListRecordingDates)
 	protected.HandleFunc("GET /api/videos/{id}", s.handleGetVideo)
@@ -81,14 +113,21 @@ func (s *Server) Routes() http.Handler {
 	protected.HandleFunc("GET /camera/live.m3u8", s.handleLivePlaylist)
 	protected.HandleFunc("GET /camera/{segment}", s.handleLiveSegment)
 	protected.HandleFunc("GET /camera/live.mjpg", s.handleLiveMJPEG)
+	protected.HandleFunc("GET /cameras/{id}/live.m3u8", s.handleCameraLivePlaylist)
+	protected.HandleFunc("GET /cameras/{id}/live.mjpg", s.handleCameraLiveMJPEG)
+	protected.HandleFunc("GET /cameras/{id}/{segment}", s.handleCameraLiveSegment)
 	protected.HandleFunc("POST /api/wake", s.WakeHandler)
 	mux.Handle("/api/health", s.authMgr.Middleware(protected))
 	mux.Handle("/api/status", s.authMgr.Middleware(protected))
+	mux.Handle("/api/cameras", s.authMgr.Middleware(protected))
+	mux.Handle("/api/cameras/", s.authMgr.Middleware(protected))
+	mux.Handle("/api/storage/", s.authMgr.Middleware(protected))
 	mux.Handle("/api/videos", s.authMgr.Middleware(protected))
 	mux.Handle("/api/videos/", s.authMgr.Middleware(protected))
 	mux.Handle("/api/wake", s.authMgr.Middleware(protected))
 	mux.Handle("/stream/", s.authMgr.Middleware(protected))
 	mux.Handle("/camera/", s.authMgr.Middleware(protected))
+	mux.Handle("/cameras/", s.authMgr.Middleware(protected))
 
 	// frontend estático (a própria página de login também fica aqui o JS do frontend trata o redirecionamento se não autenticado)
 	_ = mime.AddExtensionType(".webmanifest", "application/manifest+json")
@@ -132,7 +171,7 @@ func (r *statusRecorder) Flush() {
 
 func withLogging(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasPrefix(r.URL.Path, "/camera/") {
+		if !strings.HasPrefix(r.URL.Path, "/camera/") && !strings.HasPrefix(r.URL.Path, "/cameras/") {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -183,15 +222,48 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 
 // --- Status & Health ---
 
+func (s *Server) resolveDefaultLive() (*recorder.LiveHLS, *recorder.LiveMJPEG) {
+	if s.camMgr != nil {
+		if def := s.camMgr.Default(); def != nil {
+			return def.LiveHLS, def.LiveMJPEG
+		}
+	}
+	return s.live, s.mjpeg
+}
+
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	recRunning := false
-	if s.recorder != nil {
-		recRunning = s.recorder.GetStatus().Running
-	}
-	hlsRunning := s.live != nil && s.live.IsRunning()
+	hlsRunning := false
 	mjpegClients := 0
-	if s.mjpeg != nil {
-		mjpegClients = s.mjpeg.ClientCount()
+	camerasTotal := 1
+	camerasEnabled := 1
+
+	if s.camMgr != nil {
+		list := s.camMgr.List()
+		camerasTotal = len(list)
+		camerasEnabled = 0
+		for _, rt := range list {
+			if rt.GetSettings().Enabled {
+				camerasEnabled++
+			}
+			if rt.Recorder != nil && rt.Recorder.GetStatus().Running {
+				recRunning = true
+			}
+			if rt.LiveHLS != nil && rt.LiveHLS.IsRunning() {
+				hlsRunning = true
+			}
+			if rt.LiveMJPEG != nil {
+				mjpegClients += rt.LiveMJPEG.ClientCount()
+			}
+		}
+	} else {
+		if s.recorder != nil {
+			recRunning = s.recorder.GetStatus().Running
+		}
+		hlsRunning = s.live != nil && s.live.IsRunning()
+		if s.mjpeg != nil {
+			mjpegClients = s.mjpeg.ClientCount()
+		}
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
@@ -199,26 +271,67 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"recording_running":  recRunning,
 		"live_hls_running":   hlsRunning,
 		"live_mjpeg_clients": mjpegClients,
+		"cameras_total":      camerasTotal,
+		"cameras_enabled":    camerasEnabled,
 		"uptime_seconds":     int64(time.Since(s.startedAt).Seconds()),
 	})
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
-	recStatus := s.recorder.GetStatus()
-	usage, _ := s.storage.DiskUsage()
-	latest, _ := s.db.LatestVideo()
-	cameraOnline := monitor.CameraReachable(s.cfg.Camera.RTSP)
+	var recStatus recorder.Status
+	var latest *database.Video
+	cameraOnline := false
+	liveStreaming := false
+	mjpegClients := 0
+	defaultCamID := config.DefaultCameraID
+	camerasCount := 1
+
+	if s.camMgr != nil {
+		list := s.camMgr.List()
+		camerasCount = len(list)
+		if def := s.camMgr.Default(); def != nil {
+			defaultCamID = def.Config.ID
+			cameraOnline = s.camMgr.IsOnline(def)
+			if def.Recorder != nil {
+				recStatus = def.Recorder.GetStatus()
+			}
+			liveStreaming = (def.LiveHLS != nil && def.LiveHLS.IsRunning()) || (def.LiveMJPEG != nil && def.LiveMJPEG.IsRunning())
+			if def.LiveMJPEG != nil {
+				mjpegClients = def.LiveMJPEG.ClientCount()
+			}
+			if s.db != nil {
+				latest, _ = s.db.LatestVideoByCamera(def.Config.ID)
+			}
+		}
+	} else {
+		if s.recorder != nil {
+			recStatus = s.recorder.GetStatus()
+		}
+		if s.db != nil {
+			latest, _ = s.db.LatestVideo()
+		}
+		if s.cfg != nil {
+			cameraOnline = monitor.CameraReachable(s.cfg.Camera.RTSP)
+		}
+		liveStreaming = (s.live != nil && s.live.IsRunning()) || (s.mjpeg != nil && s.mjpeg.IsRunning())
+		if s.mjpeg != nil {
+			mjpegClients = s.mjpeg.ClientCount()
+		}
+	}
+
+	var usage storage.DiskUsage
+	var cleanupEstimate storage.CleanupEstimate
+	if s.storage != nil {
+		usage, _ = s.storage.DiskUsage()
+		cleanupEstimate = s.storage.EstimateCleanup()
+	}
 	memUsage := monitor.GetMemoryUsage()
 	cpuUsage := monitor.GetCPUUsage()
-	cleanupEstimate := s.storage.EstimateCleanup()
-	liveStreaming := (s.live != nil && s.live.IsRunning()) || (s.mjpeg != nil && s.mjpeg.IsRunning())
-	mjpegClients := 0
-	if s.mjpeg != nil {
-		mjpegClients = s.mjpeg.ClientCount()
-	}
 
 	resp := map[string]interface{}{
 		"camera_online":      cameraOnline,
+		"default_camera_id":  defaultCamID,
+		"cameras_count":      camerasCount,
 		"recording":          recStatus,
 		"disk_usage":         usage,
 		"memory_usage":       memUsage,
@@ -232,9 +345,159 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+// --- Multi-câmera e Configurações (SQLite) ---
+
+func (s *Server) handleListCameras(w http.ResponseWriter, r *http.Request) {
+	if s.camMgr == nil {
+		writeJSON(w, http.StatusOK, []camera.CameraSummary{})
+		return
+	}
+	usedMap := map[string]int64{}
+	if s.db != nil {
+		if m, err := s.db.TotalBytesByCamera(); err == nil {
+			usedMap = m
+		}
+	}
+	runtimes := s.camMgr.List()
+	summaries := make([]camera.CameraSummary, 0, len(runtimes))
+	for _, rt := range runtimes {
+		summaries = append(summaries, s.camMgr.Summary(rt, usedMap[rt.Config.ID]))
+	}
+	writeJSON(w, http.StatusOK, summaries)
+}
+
+func (s *Server) handleCameraStatus(w http.ResponseWriter, r *http.Request) {
+	if s.camMgr == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "câmera não encontrada"})
+		return
+	}
+	id := r.PathValue("id")
+	rt, ok := s.camMgr.Get(id)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "câmera não encontrada"})
+		return
+	}
+	var used int64
+	if s.db != nil {
+		if m, err := s.db.TotalBytesByCamera(); err == nil {
+			used = m[id]
+		}
+	}
+	writeJSON(w, http.StatusOK, s.camMgr.Summary(rt, used))
+}
+
+func (s *Server) handleGetCameraSettings(w http.ResponseWriter, r *http.Request) {
+	if s.camMgr == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "câmera não encontrada"})
+		return
+	}
+	id := r.PathValue("id")
+	rt, ok := s.camMgr.Get(id)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "câmera não encontrada"})
+		return
+	}
+	writeJSON(w, http.StatusOK, rt.GetSettings())
+}
+
+func (s *Server) handleUpdateCameraSettings(w http.ResponseWriter, r *http.Request) {
+	if s.camMgr == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "câmera não encontrada"})
+		return
+	}
+	id := r.PathValue("id")
+	var body struct {
+		Name                string  `json:"name"`
+		Enabled             bool    `json:"enabled"`
+		QuotaPct            float64 `json:"quota_pct"`
+		SegmentMin          int     `json:"segment_minutes"`
+		OfflineAfterSeconds int     `json:"offline_after_seconds"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "corpo inválido"})
+		return
+	}
+
+	updated, err := s.camMgr.ApplySettings(id, database.CameraSettings{
+		CameraID:            id,
+		Name:                body.Name,
+		Enabled:             body.Enabled,
+		QuotaPct:            body.QuotaPct,
+		SegmentMin:          body.SegmentMin,
+		OfflineAfterSeconds: body.OfflineAfterSeconds,
+	})
+	if err != nil {
+		if errors.Is(err, camera.ErrCameraNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleGetStorageSettings(w http.ResponseWriter, r *http.Request) {
+	if s.db != nil {
+		if saved, err := s.db.GetStorageSettings(); err == nil && saved != nil {
+			writeJSON(w, http.StatusOK, saved)
+			return
+		}
+	}
+	var maxUsage, targetLow int
+	if s.cfg != nil {
+		maxUsage = s.cfg.Storage.MaxUsage
+		targetLow = s.cfg.Storage.TargetLow
+	}
+	writeJSON(w, http.StatusOK, database.StorageSettings{
+		MaxUsage:  maxUsage,
+		TargetLow: targetLow,
+	})
+}
+
+func (s *Server) handleUpdateStorageSettings(w http.ResponseWriter, r *http.Request) {
+	if s.db == nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "banco de dados indisponível"})
+		return
+	}
+	var body struct {
+		MaxUsage  int `json:"max_usage"`
+		TargetLow int `json:"target_low"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "corpo inválido"})
+		return
+	}
+	if body.MaxUsage < 1 || body.MaxUsage > 99 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "max_usage deve estar entre 1 e 99"})
+		return
+	}
+	if body.TargetLow < 1 || body.TargetLow > 99 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "target_low deve estar entre 1 e 99"})
+		return
+	}
+	if body.TargetLow >= body.MaxUsage {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "target_low deve ser menor que max_usage"})
+		return
+	}
+
+	settings := database.StorageSettings{
+		MaxUsage:  body.MaxUsage,
+		TargetLow: body.TargetLow,
+		UpdatedAt: time.Now(),
+	}
+	if err := s.db.UpsertStorageSettings(settings); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, settings)
+}
+
 // --- Vídeos ---
 
 func (s *Server) handleListVideos(w http.ResponseWriter, r *http.Request) {
+	cameraID := strings.TrimSpace(r.URL.Query().Get("camera_id"))
+
 	// se "date" for informado (formato YYYY-MM-DD), filtra gravações desse dia
 	if date := r.URL.Query().Get("date"); date != "" {
 		if len(date) != 10 {
@@ -245,7 +508,13 @@ func (s *Server) handleListVideos(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "formato de data inválido (use YYYY-MM-DD)"})
 			return
 		}
-		videos, err := s.db.ListVideosByDate(date)
+		var videos []database.Video
+		var err error
+		if cameraID != "" {
+			videos, err = s.db.ListVideosByCameraAndDate(cameraID, date)
+		} else {
+			videos, err = s.db.ListVideosByDate(date)
+		}
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
@@ -270,7 +539,14 @@ func (s *Server) handleListVideos(w http.ResponseWriter, r *http.Request) {
 			offset = n
 		}
 	}
-	videos, err := s.db.ListVideos(limit, offset)
+
+	var videos []database.Video
+	var err error
+	if cameraID != "" {
+		videos, err = s.db.ListVideosByCamera(cameraID, limit, offset)
+	} else {
+		videos, err = s.db.ListVideos(limit, offset)
+	}
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -280,7 +556,14 @@ func (s *Server) handleListVideos(w http.ResponseWriter, r *http.Request) {
 
 // handleListRecordingDates retorna as datas (YYYY-MM-DD) que possuem gravação, usado para marcar no calendário do frontend quais dias têm vídeo disponível.
 func (s *Server) handleListRecordingDates(w http.ResponseWriter, r *http.Request) {
-	dates, err := s.db.RecordingDates()
+	cameraID := strings.TrimSpace(r.URL.Query().Get("camera_id"))
+	var dates []string
+	var err error
+	if cameraID != "" {
+		dates, err = s.db.RecordingDatesByCamera(cameraID)
+	} else {
+		dates, err = s.db.RecordingDates()
+	}
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -334,7 +617,7 @@ func (s *Server) handleStreamVideo(w http.ResponseWriter, r *http.Request) {
 	http.ServeFile(w, r, video.Path)
 }
 
-// --- Live view (HLS) ---
+// --- Live view (HLS & MJPEG) ---
 
 func hlsPlaylistReady(hlsDir, playlistPath string) bool {
 	data, err := os.ReadFile(playlistPath)
@@ -377,16 +660,43 @@ func hlsPlaylistReady(hlsDir, playlistPath string) bool {
 }
 
 func (s *Server) handleLivePlaylist(w http.ResponseWriter, r *http.Request) {
+	live, mjpeg := s.resolveDefaultLive()
+	s.serveLivePlaylist(w, r, live, mjpeg)
+}
+
+func (s *Server) handleCameraLivePlaylist(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if s.camMgr == nil {
+		http.NotFound(w, r)
+		return
+	}
+	rt, ok := s.camMgr.Get(id)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	if !rt.GetSettings().Enabled || rt.LiveHLS == nil {
+		http.Error(w, "stream ao vivo indisponível para esta câmera", http.StatusServiceUnavailable)
+		return
+	}
+	s.serveLivePlaylist(w, r, rt.LiveHLS, rt.LiveMJPEG)
+}
+
+func (s *Server) serveLivePlaylist(w http.ResponseWriter, r *http.Request, live *recorder.LiveHLS, mjpeg *recorder.LiveMJPEG) {
+	if live == nil {
+		http.Error(w, "stream ao vivo indisponível", http.StatusServiceUnavailable)
+		return
+	}
 	// Libera o hub MJPEG ativo antes de abrir o FFmpeg HLS para não exceder
 	// o limite de sessões RTSP simultâneas da câmera (recorder + 1 live).
-	if !s.live.IsRunning() && s.mjpeg != nil {
-		s.mjpeg.Stop()
+	if !live.IsRunning() && mjpeg != nil {
+		mjpeg.Stop()
 	}
-	if err := s.live.Touch(); err != nil {
+	if err := live.Touch(); err != nil {
 		http.Error(w, "erro ao iniciar stream ao vivo: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	hlsDir := filepath.Join(s.cfg.Storage.Path, "hls")
+	hlsDir := live.Dir()
 	path := filepath.Join(hlsDir, "live.m3u8")
 
 	// o ffmpeg leva alguns segundos para gerar init.mp4, os primeiros segmentos e uma playlist válida;
@@ -397,7 +707,7 @@ func (s *Server) handleLivePlaylist(w http.ResponseWriter, r *http.Request) {
 	defer ticker.Stop()
 
 	for !hlsPlaylistReady(hlsDir, path) {
-		if !s.live.IsRunning() {
+		if !live.IsRunning() {
 			http.Error(w, "falha ao iniciar stream ao vivo", http.StatusServiceUnavailable)
 			return
 		}
@@ -417,14 +727,41 @@ func (s *Server) handleLivePlaylist(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLiveSegment(w http.ResponseWriter, r *http.Request) {
+	live, _ := s.resolveDefaultLive()
+	s.serveLiveSegment(w, r, live)
+}
+
+func (s *Server) handleCameraLiveSegment(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if s.camMgr == nil {
+		http.NotFound(w, r)
+		return
+	}
+	rt, ok := s.camMgr.Get(id)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	if !rt.GetSettings().Enabled || rt.LiveHLS == nil {
+		http.Error(w, "stream ao vivo indisponível para esta câmera", http.StatusServiceUnavailable)
+		return
+	}
+	s.serveLiveSegment(w, r, rt.LiveHLS)
+}
+
+func (s *Server) serveLiveSegment(w http.ResponseWriter, r *http.Request, live *recorder.LiveHLS) {
 	segment := r.PathValue("segment")
 	isValidExt := strings.HasSuffix(segment, ".m4s") || strings.HasSuffix(segment, ".mp4")
 	if segment == "" || !isValidExt || strings.Contains(segment, "..") || strings.ContainsAny(segment, "/\\%") || filepath.Base(segment) != segment {
 		http.Error(w, "segmento inválido", http.StatusBadRequest)
 		return
 	}
-	s.live.Touch()
-	path := filepath.Join(s.cfg.Storage.Path, "hls", segment)
+	if live == nil {
+		http.Error(w, "stream ao vivo indisponível", http.StatusServiceUnavailable)
+		return
+	}
+	live.Touch()
+	path := filepath.Join(live.Dir(), segment)
 	if _, err := os.Stat(path); err != nil {
 		http.NotFound(w, r)
 		return
@@ -434,22 +771,48 @@ func (s *Server) handleLiveSegment(w http.ResponseWriter, r *http.Request) {
 	http.ServeFile(w, r, path)
 }
 
-/*
-	handleLiveMJPEG serve a visualização ao vivo via MJPEG (multipart HTTP),
+func (s *Server) handleLiveMJPEG(w http.ResponseWriter, r *http.Request) {
+	live, mjpeg := s.resolveDefaultLive()
+	s.serveLiveMJPEG(w, r, live, mjpeg)
+}
 
+func (s *Server) handleCameraLiveMJPEG(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if s.camMgr == nil {
+		http.NotFound(w, r)
+		return
+	}
+	rt, ok := s.camMgr.Get(id)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	if !rt.GetSettings().Enabled || rt.LiveMJPEG == nil {
+		http.Error(w, "stream ao vivo indisponível para esta câmera", http.StatusServiceUnavailable)
+		return
+	}
+	s.serveLiveMJPEG(w, r, rt.LiveHLS, rt.LiveMJPEG)
+}
+
+/*
+serveLiveMJPEG serve a visualização ao vivo via MJPEG (multipart HTTP),
 alternativa mais simples e universalmente compatível ao HLS: sem MediaSource,
 sem container de vídeo — só uma sequência de JPEGs que qualquer navegador exibe
 direto numa tag <img>. Sem áudio.
 Um único processo ffmpeg é compartilhado entre os clientes MJPEG conectados
 (respeitando o limite configurado) e encerrado quando o último cliente sai.
 */
-func (s *Server) handleLiveMJPEG(w http.ResponseWriter, r *http.Request) {
+func (s *Server) serveLiveMJPEG(w http.ResponseWriter, r *http.Request, live *recorder.LiveHLS, mjpeg *recorder.LiveMJPEG) {
+	if mjpeg == nil {
+		http.Error(w, "stream ao vivo indisponível", http.StatusServiceUnavailable)
+		return
+	}
 	// Encerra o FFmpeg HLS antes de iniciar MJPEG para liberar a vaga RTSP na câmera.
-	if s.live != nil {
-		s.live.Stop()
+	if live != nil {
+		live.Stop()
 	}
 
-	frames, unsubscribe, err := s.mjpeg.Subscribe()
+	frames, unsubscribe, err := mjpeg.Subscribe()
 	if err != nil {
 		if errors.Is(err, recorder.ErrMJPEGClientLimitReached) {
 			http.Error(w, "limite de transmissões ao vivo atingido, tente novamente em instantes", http.StatusServiceUnavailable)
@@ -461,7 +824,7 @@ func (s *Server) handleLiveMJPEG(w http.ResponseWriter, r *http.Request) {
 	}
 	defer unsubscribe()
 
-	log.Printf("[live-mjpeg] cliente conectado (%s, ativos=%d)", r.RemoteAddr, s.mjpeg.ClientCount())
+	log.Printf("[live-mjpeg] cliente conectado (%s, ativos=%d)", r.RemoteAddr, mjpeg.ClientCount())
 
 	w.Header().Set("Content-Type", "multipart/x-mixed-replace; boundary=ffmpeg")
 	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")

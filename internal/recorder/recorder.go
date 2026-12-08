@@ -32,6 +32,7 @@ type Recorder struct {
 	rtspURL        string
 	outputDir      string
 	segmentMin     int
+	filenamePrefix string
 	logPath        string
 	initialBackoff time.Duration
 	maxBackoff     time.Duration
@@ -180,14 +181,43 @@ func (r *Recorder) superviseLoop(ctx context.Context, done chan struct{}) {
 	}
 }
 
+func (r *Recorder) SetFilenamePrefix(prefix string) {
+	r.mu.Lock()
+	r.filenamePrefix = prefix
+	r.mu.Unlock()
+}
+
+func (r *Recorder) SegmentMin() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.segmentMin
+}
+
+func (r *Recorder) SetSegmentMin(min int) {
+	if min <= 0 {
+		return
+	}
+	r.mu.Lock()
+	r.segmentMin = min
+	r.mu.Unlock()
+}
+
 // runFFmpeg executa o ffmpeg uma vez e bloqueia até ele terminar.
 func (r *Recorder) runFFmpeg(ctx context.Context) error {
 	if err := os.MkdirAll(r.outputDir, 0755); err != nil {
 		return fmt.Errorf("erro ao criar diretório de saída: %w", err)
 	}
 
-	pattern := filepath.Join(r.outputDir, "%Y-%m-%d_%H-%M-%S.mp4")
-	segmentSeconds := r.segmentMin * 60
+	r.mu.Lock()
+	prefix := r.filenamePrefix
+	segMin := r.segmentMin
+	r.mu.Unlock()
+	if segMin <= 0 {
+		segMin = 10
+	}
+
+	pattern := filepath.Join(r.outputDir, prefix+"%Y-%m-%d_%H-%M-%S.mp4")
+	segmentSeconds := segMin * 60
 
 	args := []string{
 		"-rtsp_transport", "tcp",

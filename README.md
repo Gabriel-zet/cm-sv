@@ -23,7 +23,8 @@ Funcionalidades disponíveis:
 - Wake-on-LAN;
 - visualização ao vivo;
 - lista, reprodução, download e exclusão de gravações;
-- player responsivo;
+- player responsivo com enquadramento dual-lens (`8:9` completo, topo `16:9` e base `16:9`);
+- suporte a instalação como PWA (`standalone`) com pausa automática do stream em segundo plano;
 - retorno automático ao login quando a sessão expira.
 
 ### Visualização ao vivo
@@ -44,14 +45,14 @@ suporte nativo a HLS.
 
 O backend continua implementado em Go:
 
-- `internal/recorder`: supervisiona o FFmpeg e grava segmentos de 10 minutos;
-- `internal/storage`: indexa gravações no SQLite e remove vídeos antigos conforme
-  os limites de uso do disco;
-- `internal/database`: persiste os metadados das gravações;
-- `internal/api`: API REST e servidor dos assets compilados do frontend;
-- `internal/auth`: autenticação por cookie e senha com
-  PBKDF2-HMAC-SHA256;
-- `internal/monitor`: verifica a conectividade TCP da câmera.
+- `internal/camera`: gerencia múltiplas câmeras (`rtsp_pull` e base `push_ingest`), ciclo de vida e configurações persistidas em SQLite;
+- `internal/recorder`: supervisiona o FFmpeg (gravação segmentada, HLS fMP4 e hub MJPEG compartilhado) com redação RTSP nos logs;
+- `internal/storage`: indexa gravações por câmera no SQLite, aplica política de retenção respeitando cotas garantidas por câmera e reconcilia arquivos ausentes;
+- `internal/database`: persiste metadados das gravações (`videos`) e parâmetros editáveis (`camera_settings` e `storage_settings`);
+- `internal/logrotate`: rotação automática dos logs de FFmpeg;
+- `internal/api`: API REST, streams multi-câmera e servidor dos assets compilados do frontend;
+- `internal/auth`: autenticação por cookie (flag `Secure` dinâmica para HTTPS) e senha com PBKDF2-HMAC-SHA256;
+- `internal/monitor`: verifica a conectividade TCP da câmera e lê uso de CPU/memória.
 
 O backend serve `web/frontend/dist` diretamente. Node.js e npm são necessários
 somente durante o build; não são necessários em runtime.
@@ -107,17 +108,24 @@ Gere um hash para a senha:
 # pbkdf2$100000$<salt>$<hash>
 ```
 
-Preencha `configs/config.json`:
+Preencha `configs/config.json` (usando `cameras[]` para múltiplas câmeras ou o bloco legado `camera` para câmera única — ambos são compatíveis):
 
-- `camera.name`: nome exibido para a câmera;
-- `camera.rtsp`: URL RTSP real;
+- `cameras[].id`: identificador único (`a-z`, `0-9`, `-`, `_`);
+- `cameras[].name`: nome inicial exibido para a câmera;
+- `cameras[].enabled`: ativa/desativa a câmera (`true` por padrão);
+- `cameras[].mode`: `rtsp_pull` (câmera RTSP) ou `push_ingest` (câmera externa push);
+- `cameras[].rtsp`: URL RTSP real (para `rtsp_pull`);
+- `cameras[].ingest_token_hash`: hash do token dedicado (para `push_ingest` habilitada);
+- `cameras[].quota_pct`: cota garantida inicial de disco em `%` (soma máxima de `100%`);
 - `storage.path`: diretório de gravações, normalmente `/srv/camera`;
-- `storage.max_usage`: percentual que inicia a limpeza;
-- `storage.target_low`: percentual até onde a limpeza reduz o uso;
-- `storage.segment_minutes`: duração dos segmentos;
+- `storage.max_usage`: percentual inicial que inicia a limpeza;
+- `storage.target_low`: percentual inicial até onde a limpeza reduz o uso;
+- `storage.segment_minutes`: duração inicial dos segmentos;
 - `server.port`: porta HTTP;
 - `wake_mac`: MAC usado pelo Wake-on-LAN;
 - `auth.username` e `auth.password_hash`: credenciais da aplicação.
+
+Ajustes operacionais feitos via painel/API (nome amigável, `enabled`, `quota_pct`, `segment_minutes`, `offline_after_seconds`, `max_usage` e `target_low`) são persistidos no banco SQLite (`camera.db` dentro de `storage.path`), preservando `configs/config.json` como somente-leitura sob `systemd` (`ProtectSystem=strict`).
 
 **Nunca versione `configs/config.json`.** Ele pode conter endereço da câmera,
 usuário, senha RTSP e hash de autenticação. O arquivo está no `.gitignore`.
@@ -172,15 +180,24 @@ Todas as rotas abaixo, exceto `/api/login`, exigem sessão autenticada:
 |---|---|---|
 | POST | `/api/login` | autentica e define o cookie de sessão |
 | POST | `/api/logout` | encerra a sessão |
-| GET | `/api/status` | status da câmera, gravação, sistema e disco |
+| GET | `/api/health` | health check do servidor e contadores live |
+| GET | `/api/status` | status da câmera padrão, gravação, sistema e disco |
+| GET | `/api/cameras` | lista todas as câmeras e seu resumo operacional |
+| GET | `/api/cameras/{id}/status` | status detalhado de uma câmera |
+| GET / PUT | `/api/cameras/{id}/settings` | lê ou edita cota, nome, status ativo e retenção da câmera no SQLite |
+| GET / PUT | `/api/storage/settings` | lê ou edita `max_usage` e `target_low` no SQLite |
 | POST | `/api/wake` | envia Wake-on-LAN |
-| GET | `/api/videos?date=YYYY-MM-DD` | lista gravações de uma data |
+| GET | `/api/videos?date=YYYY-MM-DD&camera_id=ID` | lista gravações (com filtro opcional por data e câmera) |
+| GET | `/api/videos/dates?camera_id=ID` | datas com gravações (opcionalmente por câmera) |
 | GET | `/api/videos/{id}` | detalhes de uma gravação |
 | DELETE | `/api/videos/{id}` | exclui uma gravação |
 | GET | `/stream/{filename}` | reproduz ou baixa um MP4 |
-| GET | `/camera/live.mjpg` | stream ao vivo MJPEG |
-| GET | `/camera/live.m3u8` | playlist HLS ao vivo |
-| GET | `/camera/{segment}` | segmento HLS ao vivo |
+| GET | `/camera/live.mjpg` | stream ao vivo MJPEG da câmera padrão |
+| GET | `/camera/live.m3u8` | playlist HLS ao vivo da câmera padrão |
+| GET | `/camera/{segment}` | segmento HLS ao vivo da câmera padrão |
+| GET | `/cameras/{id}/live.mjpg` | stream ao vivo MJPEG de uma câmera específica |
+| GET | `/cameras/{id}/live.m3u8` | playlist HLS ao vivo de uma câmera específica |
+| GET | `/cameras/{id}/{segment}` | segmento HLS ao vivo de uma câmera específica |
 
 ## Acesso remoto e PWA no celular
 
@@ -204,25 +221,17 @@ Depois, abra `https://<nome-do-notebook>.<sua-tailnet>.ts.net` no celular:
 - **Android (Chrome):** menu `⋮` → **Instalar app** (ou **Adicionar à tela inicial**).
 - **iOS (Safari):** botão **Compartilhar** → **Adicionar à Tela de Início**.
 
-## Melhorias futuras do backend
+## Próximos passos planejados
 
-O backend atual permanece funcional e será analisado separadamente antes de
-qualquer refatoração. Possíveis linhas de evolução:
+A fundação multi-câmera, o controle de cotas no SQLite, a estabilidade de FFmpeg/HLS/MJPEG e o suporte a PWA já foram entregues. Próximas etapas planejadas:
 
-- supervisão mais explícita de processos FFmpeg;
-- redução de processos duplicados para clientes live simultâneos;
-- métricas e health checks;
-- melhorias de concorrência e indexação SQLite;
-- rotação e proteção de logs;
-- validação mais forte da configuração;
-- testes de integração Linux;
-- suporte futuro a múltiplas câmeras.
+- aceite de câmeras externas via `push_ingest` (upload atômico de segmentos, heartbeat e live push via Tailscale);
+- interface multi-câmera e edição de cotas/parâmetros no painel frontend;
+- testes de integração Linux ponta a ponta com FFmpeg sintético.
 
 ## Limitações conhecidas
 
 - SQLite usa `github.com/mattn/go-sqlite3` e exige cgo durante a compilação;
-- a verificação de câmera online testa apenas a porta TCP RTSP;
+- a verificação de câmera `rtsp_pull` online testa apenas a porta TCP RTSP;
 - HLS pode consumir mais CPU enquanto está sendo assistido;
-- a separação/dewarping de duas visões da câmera ainda não é feita pelo
-  frontend;
 - gravações e live dependem da disponibilidade real da câmera e do FFmpeg.

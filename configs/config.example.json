@@ -1,8 +1,24 @@
 {
-  "camera": {
-    "name": "camera-01",
-    "rtsp": "rtsp://usuario:senha@IP_DA_CAMERA:554"
-  },
+  "cameras": [
+    {
+      "id": "camera-01",
+      "name": "camera-01",
+      "enabled": true,
+      "mode": "rtsp_pull",
+      "rtsp": "rtsp://usuario:senha@IP_DA_CAMERA:554",
+      "quota_pct": 70
+    },
+    {
+      "id": "camera-externa-01",
+      "name": "camera-externa-01",
+      "enabled": false,
+      "mode": "push_ingest",
+      "ingest_token_hash": "",
+      "quota_pct": 30,
+      "max_segment_mb": 256,
+      "offline_after_seconds": 90
+    }
+  ],
   "storage": {
     "path": "/srv/camera",
     "max_usage": 50,
