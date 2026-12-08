@@ -23,19 +23,24 @@ import (
 	"camera-server/internal/storage"
 )
 
-const defaultMaxMJPEGClients = 2
+const (
+	defaultMaxMJPEGClients = 2
+	maxJSONBodyBytes       = 8 * 1024
+)
 
 type Server struct {
-	cfg       *config.Config
-	db        *database.DB
-	storage   *storage.Manager
-	recorder  *recorder.Recorder
-	live      *recorder.LiveHLS
-	mjpeg     *recorder.LiveMJPEG
-	camMgr    *camera.Manager
-	authMgr   *auth.Manager
-	frontend  string
-	startedAt time.Time
+	cfg               *config.Config
+	db                *database.DB
+	storage           *storage.Manager
+	recorder          *recorder.Recorder
+	live              *recorder.LiveHLS
+	mjpeg             *recorder.LiveMJPEG
+	camMgr            *camera.Manager
+	authMgr           *auth.Manager
+	frontend          string
+	startedAt         time.Time
+	loginLimiter      *ipRateLimiter
+	ingestFailLimiter *ipRateLimiter
 }
 
 func NewServer(cfg *config.Config, db *database.DB, st *storage.Manager, rec *recorder.Recorder, live *recorder.LiveHLS, authMgr *auth.Manager, frontendDir string) *Server {
@@ -44,27 +49,31 @@ func NewServer(cfg *config.Config, db *database.DB, st *storage.Manager, rec *re
 		rtspURL = cfg.Camera.RTSP
 	}
 	return &Server{
-		cfg:       cfg,
-		db:        db,
-		storage:   st,
-		recorder:  rec,
-		live:      live,
-		mjpeg:     recorder.NewLiveMJPEG(rtspURL, defaultMaxMJPEGClients),
-		authMgr:   authMgr,
-		frontend:  frontendDir,
-		startedAt: time.Now(),
+		cfg:               cfg,
+		db:                db,
+		storage:           st,
+		recorder:          rec,
+		live:              live,
+		mjpeg:             recorder.NewLiveMJPEG(rtspURL, defaultMaxMJPEGClients),
+		authMgr:           authMgr,
+		frontend:          frontendDir,
+		startedAt:         time.Now(),
+		loginLimiter:      newIPRateLimiter(10, time.Minute, 2048),
+		ingestFailLimiter: newIPRateLimiter(20, time.Minute, 2048),
 	}
 }
 
 func NewServerWithManager(cfg *config.Config, db *database.DB, st *storage.Manager, camMgr *camera.Manager, authMgr *auth.Manager, frontendDir string) *Server {
 	srv := &Server{
-		cfg:       cfg,
-		db:        db,
-		storage:   st,
-		camMgr:    camMgr,
-		authMgr:   authMgr,
-		frontend:  frontendDir,
-		startedAt: time.Now(),
+		cfg:               cfg,
+		db:                db,
+		storage:           st,
+		camMgr:            camMgr,
+		authMgr:           authMgr,
+		frontend:          frontendDir,
+		startedAt:         time.Now(),
+		loginLimiter:      newIPRateLimiter(10, time.Minute, 2048),
+		ingestFailLimiter: newIPRateLimiter(20, time.Minute, 2048),
 	}
 	if camMgr != nil {
 		if def := camMgr.Default(); def != nil {
@@ -150,7 +159,7 @@ func (s *Server) Routes() http.Handler {
 		fileServer.ServeHTTP(w, r)
 	}))
 
-	return withLogging(mux)
+	return withSecurityHeaders(withLogging(mux))
 }
 
 type statusRecorder struct {
@@ -176,6 +185,19 @@ func (r *statusRecorder) Flush() {
 	}
 }
 
+func withSecurityHeaders(next http.Handler) http.Handler {
+	const csp = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; worker-src 'self' blob:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		h.Set("Content-Security-Policy", csp)
+		next.ServeHTTP(w, r)
+	})
+}
+
 func withLogging(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasPrefix(r.URL.Path, "/camera/") && !strings.HasPrefix(r.URL.Path, "/cameras/") {
@@ -199,22 +221,52 @@ func writeJSON(w http.ResponseWriter, status int, v interface{}) {
 	json.NewEncoder(w).Encode(v)
 }
 
+func decodeLimitedJSON(r *http.Request, dst interface{}, maxBytes int64) (int, string) {
+	if r.Body == nil {
+		return http.StatusBadRequest, "corpo inválido"
+	}
+	data, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
+	if err != nil {
+		return http.StatusBadRequest, "corpo inválido"
+	}
+	if int64(len(data)) > maxBytes {
+		return http.StatusRequestEntityTooLarge, "corpo excede o tamanho máximo permitido"
+	}
+	if err := json.Unmarshal(data, dst); err != nil {
+		return http.StatusBadRequest, "corpo inválido"
+	}
+	return 0, ""
+}
+
 // --- Auth ---
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	ip := clientIP(r)
+	if blocked, retryAfter := s.loginLimiter.IsBlocked(ip); blocked {
+		secs := int(retryAfter.Seconds()) + 1
+		if secs < 1 {
+			secs = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "muitas tentativas de login, aguarde e tente novamente"})
+		return
+	}
+
 	var body struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "corpo inválido"})
+	if status, msg := decodeLimitedJSON(r, &body, maxJSONBodyBytes); status != 0 {
+		writeJSON(w, status, map[string]string{"error": msg})
 		return
 	}
 	token, err := s.authMgr.Login(body.Username, body.Password)
 	if err != nil {
+		s.loginLimiter.RecordFailure(ip)
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
 		return
 	}
+	s.loginLimiter.Reset(ip)
 	s.authMgr.SetCookieForRequest(w, r, token)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
@@ -423,8 +475,8 @@ func (s *Server) handleUpdateCameraSettings(w http.ResponseWriter, r *http.Reque
 		SegmentMin          int     `json:"segment_minutes"`
 		OfflineAfterSeconds int     `json:"offline_after_seconds"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "corpo inválido"})
+	if status, msg := decodeLimitedJSON(r, &body, maxJSONBodyBytes); status != 0 {
+		writeJSON(w, status, map[string]string{"error": msg})
 		return
 	}
 
@@ -474,8 +526,8 @@ func (s *Server) handleUpdateStorageSettings(w http.ResponseWriter, r *http.Requ
 		MaxUsage  int `json:"max_usage"`
 		TargetLow int `json:"target_low"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "corpo inválido"})
+	if status, msg := decodeLimitedJSON(r, &body, maxJSONBodyBytes); status != 0 {
+		writeJSON(w, status, map[string]string{"error": msg})
 		return
 	}
 	if body.MaxUsage < 1 || body.MaxUsage > 99 {
@@ -497,7 +549,8 @@ func (s *Server) handleUpdateStorageSettings(w http.ResponseWriter, r *http.Requ
 		UpdatedAt: time.Now(),
 	}
 	if err := s.db.UpsertStorageSettings(settings); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		log.Printf("[api] erro ao salvar storage_settings: %v", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "erro interno ao salvar configurações"})
 		return
 	}
 	writeJSON(w, http.StatusOK, settings)
@@ -526,7 +579,8 @@ func (s *Server) handleListVideos(w http.ResponseWriter, r *http.Request) {
 			videos, err = s.db.ListVideosByDate(date)
 		}
 		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			log.Printf("[api] erro ao listar vídeos por data: %v", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "erro interno ao listar gravações"})
 			return
 		}
 		writeJSON(w, http.StatusOK, videos)
@@ -558,7 +612,8 @@ func (s *Server) handleListVideos(w http.ResponseWriter, r *http.Request) {
 		videos, err = s.db.ListVideos(limit, offset)
 	}
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		log.Printf("[api] erro ao listar vídeos: %v", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "erro interno ao listar gravações"})
 		return
 	}
 	writeJSON(w, http.StatusOK, videos)
@@ -575,7 +630,8 @@ func (s *Server) handleListRecordingDates(w http.ResponseWriter, r *http.Request
 		dates, err = s.db.RecordingDates()
 	}
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		log.Printf("[api] erro ao listar datas de gravação: %v", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "erro interno ao listar datas"})
 		return
 	}
 	writeJSON(w, http.StatusOK, dates)
@@ -602,7 +658,8 @@ func (s *Server) handleDeleteVideo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.storage.DeleteVideo(id); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		log.Printf("[api] erro ao excluir vídeo id=%d: %v", id, err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "erro interno ao excluir gravação"})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "excluído"})
@@ -619,6 +676,19 @@ func (s *Server) handleStreamVideo(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		http.Error(w, "vídeo não encontrado", http.StatusNotFound)
 		return
+	}
+	if s.storage != nil {
+		baseDir, errBase := filepath.Abs(s.storage.Dir())
+		targetPath, errTarget := filepath.Abs(video.Path)
+		if errBase != nil || errTarget != nil {
+			http.Error(w, "vídeo não encontrado", http.StatusNotFound)
+			return
+		}
+		rel, errRel := filepath.Rel(baseDir, targetPath)
+		if errRel != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			http.Error(w, "vídeo não encontrado", http.StatusNotFound)
+			return
+		}
 	}
 	if _, err := os.Stat(video.Path); err != nil {
 		http.Error(w, "arquivo não encontrado no disco", http.StatusNotFound)
@@ -902,6 +972,17 @@ func extractIngestToken(r *http.Request) string {
 }
 
 func (s *Server) authenticateIngestCamera(w http.ResponseWriter, r *http.Request) (*camera.CameraRuntime, bool) {
+	ip := clientIP(r)
+	if blocked, retryAfter := s.ingestFailLimiter.IsBlocked(ip); blocked {
+		secs := int(retryAfter.Seconds()) + 1
+		if secs < 1 {
+			secs = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "muitas tentativas inválidas de ingestão"})
+		return nil, false
+	}
+
 	if s.camMgr == nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "câmera não encontrada"})
 		return nil, false
@@ -918,9 +999,11 @@ func (s *Server) authenticateIngestCamera(w http.ResponseWriter, r *http.Request
 	}
 	token := extractIngestToken(r)
 	if !auth.VerifyIngestToken(token, rt.Config.IngestTokenHash) {
+		s.ingestFailLimiter.RecordFailure(ip)
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "token de ingestão inválido"})
 		return nil, false
 	}
+	s.ingestFailLimiter.Reset(ip)
 	if !rt.GetSettings().Enabled {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "câmera desativada"})
 		return nil, false
@@ -942,6 +1025,27 @@ func (s *Server) handleIngestHeartbeat(w http.ResponseWriter, r *http.Request) {
 			if err := json.Unmarshal(bodyBytes, &parsed); err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "payload de telemetria inválido"})
 				return
+			}
+			if parsed.QueueDepth < 0 {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "queue_depth inválido"})
+				return
+			}
+			if parsed.BatteryPct != nil && (*parsed.BatteryPct < 0 || *parsed.BatteryPct > 100) {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "battery_pct deve estar entre 0 e 100"})
+				return
+			}
+			if parsed.SourceInfo != "" {
+				cleanInfo := strings.Map(func(ch rune) rune {
+					if ch < 0x20 || ch == 0x7f {
+						return -1
+					}
+					return ch
+				}, strings.TrimSpace(parsed.SourceInfo))
+				runes := []rune(cleanInfo)
+				if len(runes) > 64 {
+					cleanInfo = string(runes[:64])
+				}
+				parsed.SourceInfo = cleanInfo
 			}
 			tel = &parsed
 		}
@@ -995,7 +1099,8 @@ func (s *Server) handleIngestSegment(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, storage.ErrInvalidFilename), errors.Is(err, storage.ErrEmptySegment), errors.Is(err, storage.ErrInvalidMedia):
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		default:
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			log.Printf("[api] erro ao ingerir segmento (%s): %v", rt.Config.ID, err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "erro interno ao processar segmento"})
 		}
 		return
 	}

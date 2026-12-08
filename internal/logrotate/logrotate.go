@@ -28,7 +28,7 @@ func Open(path string, maxBytes int64) (*os.File, error) {
 	if info, err := os.Stat(path); err == nil && info.Size() > maxBytes {
 		os.Rename(path, path+".old") // melhor esforço: se falhar, só cresce mais um pouco até a próxima checagem
 	}
-	return os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	return os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0640)
 }
 
 /*
@@ -50,7 +50,7 @@ func RotateIfNeeded(f *os.File, path string, maxBytes int64) (*os.File, error) {
 	}
 	f.Close()
 	os.Rename(path, path+".old")
-	return os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	return os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0640)
 }
 
 /*

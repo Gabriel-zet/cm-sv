@@ -79,6 +79,10 @@ func (m *Manager) getDefaultCameraID() string {
 	return id
 }
 
+func (m *Manager) Dir() string {
+	return m.dir
+}
+
 func (m *Manager) RecordingsDirForCamera(cameraID string) string {
 	return filepath.Join(m.dir, cameraID)
 }
@@ -506,7 +510,7 @@ func (m *Manager) IngestSegment(cameraID, filename string, body io.Reader, maxBy
 		return nil, ErrInvalidMedia
 	}
 
-	if err := os.Chmod(tmpPath, 0644); err != nil {
+	if err := os.Chmod(tmpPath, 0640); err != nil {
 		return nil, fmt.Errorf("erro ao ajustar permissão do segmento: %w", err)
 	}
 
